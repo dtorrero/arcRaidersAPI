@@ -213,7 +213,10 @@ class UiTests(unittest.TestCase):
     # ------------------------------------------------------------- tests
 
     def test_tk_appname_is_unique(self):
-        self.assertEqual(self.app.tk.call("tk", "appname"), "arcraiders-conditions")
+        # Tk appends " #N" when another instance already owns the name on this display.
+        self.assertTrue(
+            str(self.app.tk.call("tk", "appname")).startswith("arcraiders-conditions")
+        )
 
     def test_window_icon_is_loaded(self):
         self.assertGreaterEqual(len(self.app._icon_images), 2)
@@ -241,7 +244,8 @@ class UiTests(unittest.TestCase):
             text=True,
             timeout=10,
         ).stdout
-        self.assertIn('"arcraiders-conditions"', props)
+        self.assertIn('"Arcraiders-conditions"', props)
+        self.assertIn('"arcraiders-conditions', props)
         self.assertNotIn('"Tk"', props)
         self.assertIn("_NET_WM_ICON", props)
 
