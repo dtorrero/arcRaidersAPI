@@ -75,7 +75,9 @@ to each trial (and seeing the trials on each event card).
 ## Run
 
 ```bash
-python3 main.py
+python3 main.py                          # start the app
+python3 main.py --install-menu-entry     # add “Arc Raiders Conditions” to the KDE/GNOME menu
+python3 main.py --uninstall-menu-entry   # remove the menu entry again
 ```
 
 Keyboard: `F5` refresh · `Ctrl+F` focus search · `Esc` close note dialog ·
@@ -99,17 +101,26 @@ This app avoids the collision:
   via `wm iconphoto`, i.e. the `_NET_WM_ICON` hint).
 
 So it gets its own taskbar entry and icon without any setup (it runs under
-XWayland on Wayland sessions, where the same hints apply). Optionally install a
-desktop entry so it also has a proper name/icon and can be pinned:
+XWayland on Wayland sessions, where the same hints apply).
+
+### Application-menu entry (KDE/GNOME)
+
+Add “Arc Raiders Conditions” to the application launcher/menu (and pin it there):
 
 ```bash
-cp assets/arcraiders-conditions.desktop ~/.local/share/applications/
-mkdir -p ~/.local/share/icons/hicolor/64x64/apps
-cp arc_conditions/assets/icon.png ~/.local/share/icons/hicolor/64x64/apps/arcraiders-conditions.png
+python3 main.py --install-menu-entry     # writes the .desktop file + icon, refreshes the menu cache
+python3 main.py --uninstall-menu-entry   # removes both again
 ```
 
-Adjust `Exec=`/`Path=` in the `.desktop` file if you move the repo; keep
-`StartupWMClass=arcraiders-conditions`.
+The installer writes (honouring `$XDG_DATA_HOME` when set):
+
+- `~/.local/share/applications/arcraiders-conditions.desktop` — with `Exec`/`Path`
+  pointing at this checkout (re-run the installer if you move the repo),
+  `Icon=arcraiders-conditions`, `StartupWMClass=arcraiders-conditions`,
+  `Categories=Game;`
+- `~/.local/share/icons/hicolor/64x64/apps/arcraiders-conditions.png`
+- and rebuilds the KDE/GNOME caches (`kbuildsycoca6`/`kbuildsycoca5`,
+  `update-desktop-database`) so the entry shows up immediately.
 
 ## What the API gives us
 
@@ -225,13 +236,13 @@ arc_conditions/
   core.py                   pure logic: parsing, region guess, filters, slots, formatting,
                             filter summaries, trials + trial/event link helpers
   store.py                  JSON persistence (favorites, notes, trial links, filters, region)
+  desktop.py                KDE/GNOME menu entry installer (.desktop file + icon + cache refresh)
   trial_images.py           trial image download/cache + optional Pillow thumbnails
   ui.py                     tkinter UI (Live now / Schedule / Saved ★ / Trials ⚑, dialogs)
-  assets/icon.png           64x64 window icon (also used by the desktop entry)
-assets/
-  arcraiders-conditions.desktop   optional Linux/KDE desktop entry
+  assets/icon.png           64x64 window icon (also used by the menu entry)
 tests/
   test_core.py              parsing, region guessing, filters, grouping, formatting
+  test_desktop.py           menu-entry rendering, Exec quoting, XDG install/uninstall
   test_store_api.py         persistence round-trips, corrupt files, API cache/errors
   test_ui.py                display-dependent UI tests (skipped without a display)
 docs/screenshots/           screenshots used in this README
@@ -243,8 +254,8 @@ docs/screenshots/           screenshots used in this README
 python3 -m unittest discover -s tests -t . -v
 ```
 
-- `test_core.py` / `test_store_api.py` need no display and no network (the API
-  cache tests use a stub opener).
+- `test_core.py` / `test_store_api.py` / `test_desktop.py` need no display and
+  no network (the API cache tests use a stub opener).
 - `test_ui.py` drives the real UI with a stub payload: it checks that every
   filter checkbox is visible and clickable at the default window size, performs
   real clicks to select a map + condition, verifies stars/notes are per
