@@ -6,6 +6,7 @@ import dataclasses
 import queue
 import threading
 import tkinter as tk
+import webbrowser
 import tkinter.font as tkfont
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -13,7 +14,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
-from . import api, core, store
+from . import api, core, store, trial_images
 
 COLORS = {
     "bg": "#14171d",
@@ -31,7 +32,7 @@ COLORS = {
     "danger": "#ef6a6a",
 }
 
-TAB_NAMES = ("live", "schedule", "saved")
+TAB_NAMES = ("live", "schedule", "saved", "trials")
 
 
 def badge_style(kind: str) -> str:
@@ -161,6 +162,169 @@ class NoteDialog(tk.Toplevel):
         self.destroy()
 
 
+class CheckPickerDialog(tk.Toplevel):
+    """Modal checklist picker used for trial <-> event linking.
+
+    ``rows`` holds ``(key, label, checked)`` items; a ``None`` key renders as a
+    section header. ``on_apply`` receives the set of ticked keys.
+    """
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        heading: str,
+        subheading: str = "",
+        rows: list[tuple[str | None, str, bool | None]],
+        on_apply: Callable[[set[str]], None],
+        apply_text: str = "Apply",
+        searchable: bool = False,
+        empty_text: str = "Nothing to select.",
+    ) -> None:
+        super().__init__(parent)
+        self._on_apply = on_apply
+        self._rows = rows
+        self._empty_text = empty_text
+        self._vars: dict[str, tk.BooleanVar] = {
+            key: tk.BooleanVar(value=bool(checked))
+            for key, _label, checked in rows
+            if key is not None
+        }
+        self._search_var = tk.StringVar()
+        self._search_text = ""
+        self._search_job: str | None = None
+        self._activate_job: str | None = None
+        self.title(heading[:60] or "Select")
+        self.configure(bg=COLORS["bg"])
+        self.transient(parent)
+        self.minsize(540, 380)
+        self.columnconfigure(0, weight=1)
+
+        top = ttk.Frame(self, padding=(14, 12, 14, 4))
+        top.grid(row=0, column=0, sticky="ew")
+        ttk.Label(
+            top, text=heading, style="Section.TLabel", wraplength=540, justify="left"
+        ).pack(anchor="w")
+        if subheading:
+            ttk.Label(
+                top, text=subheading, style="Muted.TLabel", wraplength=540, justify="left"
+            ).pack(anchor="w", pady=(2, 0))
+
+        row_index = 1
+        self._search_entry: ttk.Entry | None = None
+        if searchable:
+            search_row = ttk.Frame(self, padding=(14, 4, 14, 4))
+            search_row.grid(row=1, column=0, sticky="ew")
+            ttk.Label(search_row, text="Search", style="Muted.TLabel").pack(
+                side="left", padx=(0, 6)
+            )
+            self._search_entry = ttk.Entry(search_row, textvariable=self._search_var)
+            self._search_entry.pack(side="left", fill="x", expand=True)
+            self._search_var.trace_add("write", self._on_search_changed)
+            row_index = 2
+
+        list_wrapper = ttk.Frame(self, padding=(14, 2, 14, 2))
+        list_wrapper.grid(row=row_index, column=0, sticky="nsew")
+        list_wrapper.rowconfigure(0, weight=1)
+        list_wrapper.columnconfigure(0, weight=1)
+        self.rowconfigure(row_index, weight=1)
+        self._scroll = ScrollFrame(list_wrapper, bg=COLORS["bg"])
+        self._scroll.grid(row=0, column=0, sticky="nsew")
+        self._populate("")
+
+        bottom = ttk.Frame(self, padding=(14, 6, 14, 12))
+        bottom.grid(row=row_index + 1, column=0, sticky="ew")
+        ttk.Button(
+            bottom, text=apply_text, style="Accent.TButton", command=self._apply
+        ).pack(side="right")
+        ttk.Button(bottom, text="Cancel", command=self._cancel).pack(
+            side="right", padx=(0, 6)
+        )
+
+        self.bind("<Escape>", lambda _event: self._cancel())
+        self.bind("<Control-Return>", lambda _event: self._apply())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self._activate_job = self.after(10, self._activate)
+
+    def _populate(self, query: str) -> None:
+        content = self._scroll.body
+        for child in content.winfo_children():
+            child.destroy()
+        if not self._rows:
+            ttk.Label(
+                content, text=self._empty_text, style="Empty.TLabel"
+            ).pack(anchor="w", padx=4, pady=10)
+            return
+        shown = 0
+        for key, label, _checked in self._rows:
+            if key is None:
+                if query:
+                    continue
+                ttk.Label(content, text=label, style="Heading.TLabel").pack(
+                    anchor="w", pady=(10, 2)
+                )
+                continue
+            if query and query not in label.casefold():
+                continue
+            shown += 1
+            ttk.Checkbutton(
+                content, text=label, variable=self._vars[key], style="Small.TCheckbutton"
+            ).pack(anchor="w")
+        if shown == 0:
+            ttk.Label(
+                content, text="No entries match the search.", style="Empty.TLabel"
+            ).pack(anchor="w", padx=4, pady=10)
+
+    def _activate(self) -> None:
+        self._activate_job = None
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        if self._search_entry is not None:
+            self._search_entry.focus_set()
+
+    def _on_search_changed(self, *_args: Any) -> None:
+        if self._search_job is not None:
+            try:
+                self.after_cancel(self._search_job)
+            except ValueError:
+                pass
+        self._search_job = self.after(150, self._apply_search)
+
+    def _apply_search(self) -> None:
+        self._search_job = None
+        query = self._search_var.get().strip().casefold()
+        if query == self._search_text:
+            return
+        self._search_text = query
+        self._populate(query)
+
+    def _apply(self) -> None:
+        selected = {key for key, var in self._vars.items() if var.get()}
+        callback = self._on_apply
+        self._close()
+        callback(selected)
+
+    def _cancel(self) -> None:
+        self._close()
+
+    def _close(self) -> None:
+        for job in (self._search_job, self._activate_job):
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except (tk.TclError, ValueError):
+                    pass
+        self._search_job = None
+        self._activate_job = None
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
 class App(tk.Tk):
     """Main application window."""
 
@@ -170,6 +334,7 @@ class App(tk.Tk):
         self,
         *,
         fetcher: Callable[..., dict[str, Any]] | None = None,
+        trials_fetcher: Callable[..., dict[str, Any]] | None = None,
         autostart: bool = True,
     ) -> None:
         # A unique WM_CLASS keeps the window from being matched to the desktop
@@ -185,9 +350,17 @@ class App(tk.Tk):
         self._set_window_icon()
 
         self._fetcher = fetcher or api.fetch_conditions
+        self._trials_fetcher = trials_fetcher or api.fetch_trials
         self._state = store.load_state()
         self._favorites: set[str] = set(self._state["favorites"])
         self._notes: dict[str, str] = dict(self._state["notes"])
+        self._trial_links: dict[str, dict[str, Any]] = dict(self._state.get("trial_links") or {})
+        self._trials_feed: core.TrialFeed | None = None
+        self._trials_error: str | None = None
+        self._photo_cache = trial_images.PhotoCache()
+        self._trial_week_key: str | None = None
+        self._trial_weeks: list[core.TrialWeek] = []
+        self._trial_week_var = tk.StringVar()
         self._filters = core.Filters.from_dict(self._state["filters"])
         stored_region = self._state.get("region")
         self._region = stored_region if stored_region in core.REGIONS else core.guess_region()
@@ -210,7 +383,14 @@ class App(tk.Tk):
         self._current_tab = "live"
         self._search_job: str | None = None
 
-        self._fetch_queue: queue.Queue[tuple[dict[str, Any] | None, str | None]] = queue.Queue()
+        self._fetch_queue: queue.Queue[
+            tuple[
+                dict[str, Any] | None,
+                str | None,
+                dict[str, Any] | None,
+                str | None,
+            ]
+        ] = queue.Queue()
         self._map_names: list[str] = []
         self._cond_names: list[str] = []
         self._map_vars: dict[str, tk.BooleanVar] = {}
@@ -487,10 +667,13 @@ class App(tk.Tk):
         ttk.Button(bar, text="Import JSON…", command=self._import_saved).pack(side="right", padx=(0, 6))
         ttk.Button(bar, text="Export JSON…", command=self._export_saved).pack(side="right", padx=(0, 6))
         self._notebook.add(saved_page, text="Saved ★")
+        self._trials_scroll = ScrollFrame(self._notebook, bg=COLORS["bg"])
+        self._notebook.add(self._trials_scroll, text="Trials ⚑")
 
         self._live_body = self._live_scroll.body
         self._schedule_body = self._schedule_scroll.body
         self._saved_body = self._saved_scroll.body
+        self._trials_body = self._trials_scroll.body
         self._notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     def _install_mousewheel(self) -> None:
@@ -549,35 +732,70 @@ class App(tk.Tk):
     def _fetch_worker(self, force: bool) -> None:
         payload: dict[str, Any] | None = None
         error: str | None = None
+        trials_payload: dict[str, Any] | None = None
+        trials_error: str | None = None
         try:
             payload = self._fetcher(force=force)
         except Exception as exc:  # noqa: BLE001 - surfaced in the UI footer
             error = str(exc) or exc.__class__.__name__
-        self._fetch_queue.put((payload, error))
+        try:
+            trials_payload = self._trials_fetcher(force=force)
+        except Exception as exc:  # noqa: BLE001 - surfaced in the Trials tab
+            trials_error = str(exc) or exc.__class__.__name__
+        if trials_payload is not None:
+            try:
+                feed = core.normalize_trials(trials_payload)
+                urls = [trial.image_url for trial in (*feed.active, *feed.upcoming)]
+                for week in feed.weeks:
+                    if week.state != "past":
+                        urls.extend(trial.image_url for trial in week.trials)
+                trial_images.download_missing(urls)
+            except Exception:  # noqa: BLE001 - image cache is best effort
+                pass
+        self._fetch_queue.put((payload, error, trials_payload, trials_error))
 
     def _poll_fetch_queue(self) -> None:
         try:
             while True:
-                payload, error = self._fetch_queue.get_nowait()
-                self._on_fetch_done(payload, error)
+                item = self._fetch_queue.get_nowait()
+                self._on_fetch_done(*item)
         except queue.Empty:
             pass
         self.after(150, self._poll_fetch_queue)
 
-    def _on_fetch_done(self, payload: dict[str, Any] | None, error: str | None) -> None:
+    def _on_fetch_done(
+        self,
+        payload: dict[str, Any] | None,
+        error: str | None,
+        trials_payload: dict[str, Any] | None = None,
+        trials_error: str | None = None,
+    ) -> None:
         self._loading = False
         self._refresh_due = self.AUTO_REFRESH_SECONDS
+        changed = False
         if payload is not None:
             self._payload = payload
             self._last_updated = self._now()
             self._last_error = None
             self._rebuild_occurrences()
-            self._mark_dirty()
-            self._render_active()
+            changed = True
         else:
             self._last_error = error or "Unknown error"
             if self._payload is None:
-                self._render_active()
+                changed = True
+        if trials_payload is not None:
+            try:
+                self._trials_feed = core.normalize_trials(trials_payload)
+                self._trials_error = None
+            except ValueError as exc:
+                self._trials_error = f"Unexpected trial data: {exc}"
+            changed = True
+        elif trials_error:
+            self._trials_error = trials_error
+            changed = True
+        if changed:
+            self._mark_dirty()
+            self._render_active()
         self._update_status()
         self._update_footer()
 
@@ -762,8 +980,10 @@ class App(tk.Tk):
             self._render_live()
         elif name == "schedule":
             self._render_schedule()
-        else:
+        elif name == "saved":
             self._render_saved()
+        else:
+            self._render_trials()
         self._dirty[name] = False
 
     @staticmethod
@@ -840,7 +1060,11 @@ class App(tk.Tk):
             self._horizon_var.set(f"No occurrences for {region_label} in the current API window.")
         else:
             self._horizon_var.set("")
-        problems = [text for text in (self._last_error, self._save_error) if text]
+        problems = [
+            text
+            for text in (self._last_error, self._trials_error, self._save_error)
+            if text
+        ]
         self._error_var.set("⚠ " + " · ".join(problems) if problems else "")
 
     # ------------------------------------------------------- stars and notes
@@ -1005,8 +1229,10 @@ class App(tk.Tk):
         self._favorites = set(imported["favorites"])
         self._notes = dict(imported["notes"])
         self._filters = core.Filters.from_dict(imported["filters"])
+        self._trial_links = {key: dict(value) for key, value in imported["trial_links"].items()}
         self._state["favorites"] = list(imported["favorites"])
         self._state["notes"] = dict(imported["notes"])
+        self._state["trial_links"] = self._trial_links
         self._state["filters"] = dict(imported["filters"])
         if imported["region"]:
             self._region = imported["region"]
@@ -1045,6 +1271,435 @@ class App(tk.Tk):
         self._mark_dirty()
         self._render_active()
         self._update_saved_count()
+
+    # --------------------------------------------------------------- trials
+
+    def _fallback_trial_weeks(self, feed: core.TrialFeed) -> list[core.TrialWeek]:
+        weeks: list[core.TrialWeek] = []
+        if feed.active:
+            weeks.append(
+                core.TrialWeek(None, None, None, feed.active_window_end, "active", feed.active)
+            )
+        if feed.upcoming:
+            weeks.append(
+                core.TrialWeek(None, None, feed.next_window_start, None, "upcoming", feed.upcoming)
+            )
+        return weeks
+
+    def _visible_trial_weeks(self, feed: core.TrialFeed) -> list[core.TrialWeek]:
+        weeks = [week for week in feed.weeks if week.state != "past"]
+        return weeks or self._fallback_trial_weeks(feed)
+
+    def _week_label(self, week: core.TrialWeek, now: datetime) -> str:
+        if week.season is not None and week.week is not None:
+            title = f"S{week.season} · W{week.week:02d}"
+        else:
+            title = "This week" if week.state == "active" else "Next week"
+        if week.state == "active":
+            return f"{title} — this week"
+        if week.start is not None:
+            local = core.to_local(week.start)
+            return f"{title} — starts {core.format_day_label(local.date())} {local:%H:%M}"
+        return title
+
+    def _selected_trial_week(
+        self, feed: core.TrialFeed, now: datetime
+    ) -> core.TrialWeek | None:
+        weeks = self._visible_trial_weeks(feed)
+        self._trial_weeks = weeks
+        if not weeks:
+            return None
+        for week in weeks:
+            if week.key == self._trial_week_key:
+                return week
+        chosen = next((week for week in weeks if week.state == "active"), weeks[0])
+        self._trial_week_key = chosen.key
+        return chosen
+
+    def _on_trial_week_selected(self, _event: Any = None) -> None:
+        label = self._trial_week_var.get()
+        now = self._now()
+        for week in self._trial_weeks:
+            if self._week_label(week, now) == label:
+                self._trial_week_key = week.key
+                break
+        self._render_trials()
+
+    def _trial_meta_text(self, trial: core.Trial) -> str:
+        parts: list[str] = []
+        if trial.type:
+            parts.append(trial.type)
+        if trial.multiplier is not None:
+            parts.append(f"×{trial.multiplier:g}")
+        if trial.milestones:
+            parts.append("goals " + " / ".join(f"{value:,}" for value in trial.milestones))
+        if trial.map_names:
+            parts.append("map: " + ", ".join(trial.map_names))
+        return " · ".join(parts) if parts else "Weekly trial"
+
+    def _event_slot_text(
+        self,
+        occurrence_key: str,
+        occurrence: core.Occurrence | None,
+        now: datetime,
+    ) -> str:
+        try:
+            map_name, condition, start = core.split_occurrence_key(occurrence_key)
+        except ValueError:
+            return occurrence_key
+        if occurrence is None:
+            local = core.to_local(start)
+            return (
+                f"{core.format_day_label(local.date())} {local:%H:%M} local"
+                f" · {map_name} · {condition} · not in the current API window"
+            )
+        local_start = core.to_local(occurrence.start)
+        return (
+            f"{core.format_day_label(local_start.date())} "
+            f"{core.format_time_range(occurrence.start, occurrence.end)}"
+            f" · {map_name} · {condition} · {core.countdown_text(occurrence, now)}"
+        )
+
+    def _trial_info(self, trial_id: str) -> tuple[str, str]:
+        if self._trials_feed is not None:
+            trial = self._trials_feed.by_id.get(trial_id)
+            if trial is not None:
+                return trial.name, trial.image_url
+        snapshot = self._trial_links.get(trial_id) or {}
+        name = str(snapshot.get("name") or trial_id)
+        return name, str(snapshot.get("image_url") or "")
+
+    def _trial_button(self, parent: tk.Misc, occurrence_key: str) -> ttk.Button:
+        linked = bool(core.occurrence_trial_ids(self._trial_links, occurrence_key))
+        return ttk.Button(
+            parent,
+            text="⚑ Trials…" if linked else "⚑ Trial…",
+            style="CardStarOn.TButton" if linked else "Card.TButton",
+            command=lambda key=occurrence_key: self.open_trial_link_dialog(key),
+            takefocus=False,
+        )
+
+    def _trial_chips(self, parent: tk.Misc, occurrence_key: str) -> ttk.Frame | None:
+        trial_ids = core.occurrence_trial_ids(self._trial_links, occurrence_key)
+        if not trial_ids:
+            return None
+        frame = ttk.Frame(parent, style="Card.TFrame")
+        for trial_id in trial_ids:
+            name, image_url = self._trial_info(trial_id)
+            photo = self._photo_cache.get(image_url, (20, 20))
+            if photo is not None:
+                ttk.Label(frame, image=photo, style="Card.TLabel").pack(
+                    side="left", padx=(0, 4)
+                )
+            ttk.Label(frame, text=f"⚑ {name}", style="CardNote.TLabel").pack(
+                side="left", padx=(0, 12)
+            )
+        return frame
+
+    def _open_link(self, url: str) -> None:
+        try:
+            webbrowser.open(url)
+        except Exception:  # noqa: BLE001 - opening a browser is best effort
+            pass
+
+    def _save_trial_links(self, links: dict[str, dict[str, Any]]) -> None:
+        self._trial_links = links
+        self._state["trial_links"] = links
+        self._save_state()
+        self._mark_dirty()
+        self._render_active()
+
+    def _apply_trial_events(self, trial: core.Trial, selected: set[str]) -> None:
+        links = self._trial_links
+        attached = set(core.trial_events(links, trial.id))
+        for occurrence_key in attached - selected:
+            links = core.unlink_trial_event(links, trial.id, occurrence_key)
+        for occurrence_key in selected:
+            links = core.link_trial_event(links, trial, occurrence_key)
+        self._save_trial_links(links)
+
+    def detach_trial_event(self, trial_id: str, occurrence_key: str) -> None:
+        self._save_trial_links(
+            core.unlink_trial_event(self._trial_links, trial_id, occurrence_key)
+        )
+
+    def _apply_occurrence_trials(
+        self, occurrence_key: str, selected: dict[str, tuple[str, str]]
+    ) -> None:
+        payload = {
+            trial_id: {"name": name, "image_url": image}
+            for trial_id, (name, image) in selected.items()
+        }
+        self._save_trial_links(
+            core.set_occurrence_trials(self._trial_links, occurrence_key, payload)
+        )
+
+    def open_trial_event_picker(self, trial: core.Trial) -> None:
+        now = self._now()
+        attached = set(core.trial_events(self._trial_links, trial.id))
+        rows: list[tuple[str | None, str, bool | None]] = []
+        missing = [
+            key for key in attached if core.find_occurrence(self._occurrences, key) is None
+        ]
+        if missing:
+            rows.append((None, "ATTACHED — OUTSIDE THE CURRENT API WINDOW", None))
+            for key in core.sort_occurrence_keys(missing):
+                rows.append((key, self._event_slot_text(key, None, now), True))
+        rows.append((None, "UPCOMING IN THE CURRENT API WINDOW", None))
+        for occurrence in self._occurrences:
+            if occurrence.end <= now:
+                continue
+            rows.append(
+                (
+                    occurrence.key,
+                    self._event_slot_text(occurrence.key, occurrence, now),
+                    occurrence.key in attached,
+                )
+            )
+
+        def on_apply(selected: set[str]) -> None:
+            self._apply_trial_events(trial, selected)
+
+        CheckPickerDialog(
+            self,
+            heading=f"Add events — {trial.name}",
+            subheading="Tick the map · condition · day/time slots planned for this trial.",
+            rows=rows,
+            on_apply=on_apply,
+            apply_text="Attach selected",
+            searchable=True,
+            empty_text="No upcoming conditions in the current API window.",
+        )
+
+    def open_trial_link_dialog(self, occurrence_key: str) -> None:
+        now = self._now()
+        linked_ids = core.occurrence_trial_ids(self._trial_links, occurrence_key)
+        meta: dict[str, tuple[str, str]] = {}
+        rows: list[tuple[str | None, str, bool | None]] = []
+        feed = self._trials_feed
+        if feed is not None:
+            for week in self._visible_trial_weeks(feed):
+                rows.append((None, self._week_label(week, now).upper(), None))
+                for trial in week.trials:
+                    if trial.id in meta:
+                        continue
+                    meta[trial.id] = (trial.name, trial.image_url)
+                    rows.append((trial.id, trial.name, trial.id in linked_ids))
+        extras = [trial_id for trial_id in linked_ids if trial_id not in meta]
+        if extras:
+            rows.append((None, "ALSO LINKED — NOT IN THE CURRENT TRIAL FEED", None))
+            for trial_id in extras:
+                name, image = self._trial_info(trial_id)
+                meta[trial_id] = (name, image)
+                rows.append((trial_id, name, True))
+
+        def on_apply(selected: set[str]) -> None:
+            self._apply_occurrence_trials(
+                occurrence_key,
+                {trial_id: meta.get(trial_id, (trial_id, "")) for trial_id in selected},
+            )
+
+        CheckPickerDialog(
+            self,
+            heading="Trials for this event",
+            subheading=self._event_slot_text(
+                occurrence_key, core.find_occurrence(self._occurrences, occurrence_key), now
+            ),
+            rows=rows,
+            on_apply=on_apply,
+            apply_text="Apply",
+            empty_text="No weekly trials loaded yet — press ⟳ Refresh to fetch them.",
+        )
+
+    def _render_trials(self) -> None:
+        body = self._trials_body
+        self._clear_children(body)
+        self._tick_updaters["trials"] = []
+        now = self._now()
+        header = ttk.Frame(body, padding=(10, 8, 10, 2))
+        header.pack(fill="x")
+        ttk.Label(header, text="WEEKLY TRIALS", style="Heading.TLabel").pack(side="left")
+        ttk.Button(
+            header, text="⟳ Refresh", command=lambda: self.refresh(force=True)
+        ).pack(side="right")
+        ttk.Label(
+            body,
+            text="Trial data & images: MetaForge — metaforge.app/arc-raiders",
+            style="Muted.TLabel",
+        ).pack(anchor="w", padx=10)
+        if self._trials_feed is None:
+            if self._trials_error:
+                self._empty_message(
+                    body,
+                    "Could not load weekly trials:\n"
+                    + self._trials_error
+                    + "\n\nPress ⟳ Refresh (or F5) to try again.",
+                )
+            else:
+                self._empty_message(body, "Loading weekly trials…")
+            return
+        feed = self._trials_feed
+        window_parts: list[str] = []
+        if feed.active_window_end is not None:
+            if feed.active_window_end > now:
+                local_end = core.to_local(feed.active_window_end)
+                window_parts.append(
+                    f"current window ends {core.format_day_label(local_end.date())} "
+                    f"{local_end:%H:%M} local (in {core.format_countdown(feed.active_window_end - now)})"
+                )
+            else:
+                window_parts.append("current window has ended")
+        if feed.next_window_start is not None and feed.next_window_start > now:
+            local_next = core.to_local(feed.next_window_start)
+            window_parts.append(
+                f"next window starts {core.format_day_label(local_next.date())} "
+                f"{local_next:%H:%M} local (in {core.format_countdown(feed.next_window_start - now)})"
+            )
+        if window_parts:
+            ttk.Label(body, text=" · ".join(window_parts), style="Muted.TLabel").pack(
+                anchor="w", padx=10, pady=(2, 0)
+            )
+        if self._trials_error:
+            ttk.Label(
+                body,
+                text="⚠ " + self._trials_error + " — showing the last good data",
+                style="Error.TLabel",
+            ).pack(anchor="w", padx=10, pady=(2, 0))
+        week = self._selected_trial_week(feed, now)
+        if week is None:
+            self._empty_message(body, "No weekly trials in the feed right now.")
+            return
+        selector_row = ttk.Frame(body, padding=(10, 8, 10, 2))
+        selector_row.pack(fill="x")
+        ttk.Label(selector_row, text="Week", style="Muted.TLabel").pack(
+            side="left", padx=(0, 6)
+        )
+        labels = [self._week_label(item, now) for item in self._trial_weeks]
+        current_label = self._week_label(week, now)
+        if self._trial_week_var.get() != current_label:
+            self._trial_week_var.set(current_label)
+        week_box = ttk.Combobox(
+            selector_row,
+            textvariable=self._trial_week_var,
+            values=labels,
+            state="readonly",
+            width=42,
+        )
+        week_box.pack(side="left")
+        week_box.bind("<<ComboboxSelected>>", self._on_trial_week_selected)
+        ttk.Label(
+            selector_row, text=f"{len(week.trials)} trials", style="Muted.TLabel"
+        ).pack(side="left", padx=(10, 0))
+        for trial in week.trials:
+            self._build_trial_card(body, trial, now)
+        archived = [trial_id for trial_id in self._trial_links if trial_id not in feed.by_id]
+        if archived:
+            ttk.Label(
+                body, text="PLANNED FROM EARLIER WEEKS", style="Heading.TLabel"
+            ).pack(anchor="w", padx=10, pady=(14, 2))
+            for trial_id in sorted(archived):
+                snapshot = self._trial_links.get(trial_id) or {}
+                synthetic = core.Trial(
+                    id=trial_id,
+                    trial_id=trial_id,
+                    name=str(snapshot.get("name") or trial_id),
+                    image_url=str(snapshot.get("image_url") or ""),
+                    state="catalog",
+                )
+                self._build_trial_card(body, synthetic, now)
+
+    def _build_trial_card(self, parent: tk.Misc, trial: core.Trial, now: datetime) -> None:
+        card = ttk.Frame(parent, style="Card.TFrame", padding=(12, 10))
+        card.pack(fill="x", padx=10, pady=4)
+        card.columnconfigure(1, weight=1)
+
+        photo = self._photo_cache.get(trial.image_url, (132, 74))
+        if photo is not None:
+            ttk.Label(card, image=photo, style="Card.TLabel").grid(
+                row=0, column=0, rowspan=2, sticky="nw", padx=(0, 10)
+            )
+        else:
+            ttk.Label(card, text="⚑", style="CardTitle.TLabel").grid(
+                row=0, column=0, rowspan=2, sticky="nw", padx=(0, 10)
+            )
+
+        ttk.Label(
+            card,
+            text=trial.name,
+            style="CardTitle.TLabel",
+            justify="left",
+            wraplength=520,
+        ).grid(row=0, column=1, sticky="w")
+        ttk.Label(
+            card,
+            text=self._trial_meta_text(trial),
+            style="CardMuted.TLabel",
+            justify="left",
+        ).grid(row=1, column=1, sticky="w", pady=(2, 0))
+
+        actions = ttk.Frame(card, style="Card.TFrame")
+        actions.grid(row=0, column=2, rowspan=2, sticky="ne")
+        ttk.Button(
+            actions,
+            text="Add event…",
+            style="Card.TButton",
+            command=lambda item=trial: self.open_trial_event_picker(item),
+            takefocus=False,
+        ).pack(side="left")
+        if trial.guide_link:
+            ttk.Button(
+                actions,
+                text="Guide ↗",
+                style="Card.TButton",
+                command=lambda url=trial.guide_link: self._open_link(url),
+                takefocus=False,
+            ).pack(side="left", padx=(6, 0))
+
+        events_frame = ttk.Frame(card, style="Card.TFrame")
+        events_frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        events = core.trial_events(self._trial_links, trial.id)
+        if not events:
+            ttk.Label(
+                events_frame,
+                text="No events planned yet — click “Add event…” to attach a map · condition · day/time slot.",
+                style="CardMuted.TLabel",
+            ).pack(anchor="w")
+            return
+        for occurrence_key in events:
+            self._build_trial_event_row(events_frame, trial.id, occurrence_key, now)
+
+    def _build_trial_event_row(
+        self, parent: tk.Misc, trial_id: str, occurrence_key: str, now: datetime
+    ) -> None:
+        row = ttk.Frame(parent, style="Card.TFrame")
+        row.pack(fill="x", pady=1)
+        occurrence = core.find_occurrence(self._occurrences, occurrence_key)
+        active = occurrence is not None and occurrence.end > now
+        text_var = tk.StringVar(
+            value=self._event_slot_text(occurrence_key, occurrence, now)
+        )
+        ttk.Label(
+            row,
+            textvariable=text_var,
+            style="Card.TLabel" if active else "CardMuted.TLabel",
+        ).pack(side="left")
+        ttk.Button(
+            row,
+            text="✕",
+            width=3,
+            style="Card.TButton",
+            command=lambda key=occurrence_key, item=trial_id: self.detach_trial_event(item, key),
+            takefocus=False,
+        ).pack(side="right")
+
+        def update_text(
+            var: tk.StringVar = text_var,
+            key: str = occurrence_key,
+            occ: core.Occurrence | None = occurrence,
+        ) -> None:
+            var.set(self._event_slot_text(key, occ, self._now()))
+
+        self._tick_updaters["trials"].append(update_text)
 
     # -------------------------------------------------------------- renderers
 
@@ -1213,6 +1868,7 @@ class App(tk.Tk):
         ).pack(side="left", padx=(10, 0))
         self._note_button(top, occ.key).pack(side="right")
         self._star_button(top, occ.key).pack(side="right", padx=(0, 6))
+        self._trial_button(top, occ.key).pack(side="right", padx=(0, 6))
 
         bottom = ttk.Frame(card, style="Card.TFrame")
         bottom.pack(fill="x", pady=(6, 0))
@@ -1246,6 +1902,9 @@ class App(tk.Tk):
 
         self._tick_updaters["live"].append(update_countdown)
         self._tick_updaters["live"].append(update_progress)
+        chips = self._trial_chips(card, occ.key)
+        if chips is not None:
+            chips.pack(fill="x", pady=(6, 0))
 
     def _render_schedule(self) -> None:
         body = self._schedule_body
@@ -1364,10 +2023,12 @@ class App(tk.Tk):
         ttk.Label(top, textvariable=countdown_var, style=muted_style).grid(
             row=0, column=2, sticky="e", padx=(10, 8)
         )
+        trial_button = self._trial_button(top, occ.key)
+        trial_button.grid(row=0, column=3, sticky="e")
         note_button = self._note_button(top, occ.key)
-        note_button.grid(row=0, column=3, sticky="e")
+        note_button.grid(row=0, column=4, sticky="e", padx=(6, 0))
         star_button = self._star_button(top, occ.key)
-        star_button.grid(row=0, column=4, sticky="e", padx=(6, 0))
+        star_button.grid(row=0, column=5, sticky="e", padx=(6, 0))
 
         meta = ttk.Frame(card, style="Card.TFrame")
         meta.grid(row=1, column=0, sticky="w", pady=(4, 0))
@@ -1377,11 +2038,17 @@ class App(tk.Tk):
             style=muted_style,
         ).pack(side="left")
 
+        next_row = 2
+        chips = self._trial_chips(card, occ.key)
+        if chips is not None:
+            chips.grid(row=next_row, column=0, sticky="w", pady=(4, 0))
+            next_row += 1
+
         note = self._notes.get(occ.key, "").strip()
         if note:
             ttk.Label(
                 card, text=f"✎ {self._snippet(note, 110)}", style="CardNote.TLabel"
-            ).grid(row=2, column=0, sticky="w", pady=(4, 0))
+            ).grid(row=next_row, column=0, sticky="w", pady=(4, 0))
 
         def update_countdown(
             var: tk.StringVar = countdown_var, item: core.Occurrence = occ

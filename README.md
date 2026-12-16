@@ -1,10 +1,13 @@
-# Arc Raiders · Map Conditions Viewer
+# Arc Raiders · Map Conditions & Weekly Trials Planner
 
 A small desktop app (Python + tkinter, standard library only) that shows the
 rolling map-conditions schedule published by
-[`arcraiders.com/external-api/map-conditions`](https://arcraiders.com/external-api/map-conditions).
-It lets you filter the schedule, see what is live right now, and **star + annotate**
-conditions you want to remember.
+[`arcraiders.com/external-api/map-conditions`](https://arcraiders.com/external-api/map-conditions)
+and the weekly trials from the
+[MetaForge ARC Raiders API](https://metaforge.app/arc-raiders/weekly-trials).
+It lets you filter the schedule, see what is live right now, **star + annotate**
+single day/time slots, and **plan weekly trials** by attaching schedule events
+to each trial (and seeing the trials on each event card).
 
 ![Live now tab](docs/screenshots/live.png)
 
@@ -25,6 +28,15 @@ conditions you want to remember.
   with its date range and live/upcoming/ended status (or “no longer in the
   current API window”), its note, and **Export / Import JSON** backup +
   *Clear all*.
+- **Trials ⚑ tab** — this week’s 5 ARC Raiders weekly trials (plus upcoming
+  weeks via a week selector) with thumbnail, type, multiplier, goals, optional
+  map hint, `Guide ↗` link and `Add event…`. Each trial lists its planned
+  events (map · condition · day/time with live/countdown status and a ✕ to
+  unlink).
+- **Event ↔ trial planning (both ways)** — every Schedule / Live now card has
+  a `⚑ Trial…` button to tick which weekly trials that slot is planned for,
+  and shows attached trials as chips (`⚑ Damage ARC using Hairpin` +
+  thumbnail).
 - **Filters** — free-text search (map or condition), time window (`Live now`,
   `Next 6 h`, `Next 12 h`, `Next 24 h`, `All upcoming`, `All (incl. ended)`),
   condition type (`All`/`Major`/`Minor`), multi-select **Maps**, multi-select
@@ -48,12 +60,17 @@ conditions you want to remember.
 |---|---|
 | ![Schedule tab](docs/screenshots/schedule.png) | ![Saved tab](docs/screenshots/saved.png) |
 
+![Trials tab with a planned event](docs/screenshots/trials.png)
+
 ## Requirements
 
 - Python 3.10 or newer with `tkinter` (on Linux often a separate package, e.g.
   `python3-tk`; Windows/macOS Python installers include it).
-- No third-party packages — only the standard library (`urllib`, `tkinter`,
-  `json`, `unittest`, …).
+- No required third-party packages — only the standard library (`urllib`,
+  `tkinter`, `json`, `unittest`, …).
+- Optional: **Pillow** (`pip install pillow`) to show weekly-trial thumbnails
+  (MetaForge serves WebP, which Tk cannot decode); without it the app is fully
+  functional text-only.
 
 ## Run
 
@@ -130,6 +147,54 @@ Observed behaviour:
 - `iconUrl` points to SVG icons; tkinter cannot rasterize SVG without extra
   dependencies, so the UI uses colored `MAJOR` / `MINOR` badges instead.
 
+## Weekly trials (MetaForge)
+
+The **Trials ⚑** tab shows the ARC Raiders weekly trials (5 per week) and lets
+you plan them: attach schedule slots to a trial, and each Schedule/Live card
+shows the trials attached to it.
+
+Data comes from the **MetaForge ARC Raiders API**:
+`GET https://metaforge.app/api/arc-raiders/weekly-trials` (plain JSON via
+`urllib`, cached for 1 h). One response contains everything needed:
+
+- `data` — the 5 running (`is_active`) and 5 next-week (`upcoming`) trials plus
+  a catalog; each scheduled trial has `id`
+  (`weekly-trial:<trial_id>:<objective_id>:<window_id>`), `name`, `type`,
+  `multiplier`, `milestones`, `image_url`, `guide_link`, optional `map_names`,
+  `window_start` / `window_end`.
+- `weeks` — the season’s weeks (`season`, `week`, `start`, `end`, `state`:
+  `past`/`active`/`upcoming`, 5 trials each) → the week selector in the tab.
+- `activeWindowEnd` / `nextWindowStart` — epoch seconds of the running and next
+  weekly window (windows run Tuesday 10:00 UTC → Tuesday 10:00 UTC).
+
+Why this source: the same data is also exposed by `WWW::MetaForge::ArcRaiders`
+(Perl) and `@justinjd00/arc-raiders-api` (TypeScript), which are both wrappers
+around this API (the Perl source is how the endpoint and field names were
+identified); scraping the `metaforge.app/arc-raiders/weekly-trials` page
+directly is not practical because it is a JS-rendered app (plain HTTP returns
+only meta tags). Calling the REST endpoint from Python needs no extra runtime
+or dependency.
+
+**Images**: `image_url` points to WebP files on `static.metaforge.app`. Tk cannot
+decode WebP by itself, so trial thumbnails use **Pillow** when it is installed
+(`pip install pillow`, cached under
+`$XDG_CACHE_HOME/arcraiders-map-conditions/trial-images/`); without Pillow the
+tab works text-only with a ⚑ placeholder.
+
+**Planning**: in the Trials tab click **Add event…** on a trial to tick any
+upcoming/live map · condition · day/time slot of the current schedule window;
+on any Schedule/Live card click **⚑ Trial…** to tick which trials that slot is
+for. Chips on the cards and the event rows on the trials show the links both
+ways. Links are stored in `state.json` as
+`"trial_links": { "<trial id>": { "name": …, "image_url": …, "events": [ "<Map>::<Condition>::<start UTC>", … ] } }`
+(the name/image snapshot keeps older-week plans readable after the trial leaves
+the feed; those appear under “PLANNED FROM EARLIER WEEKS”).
+
+Attribution: trial data and images are maintained by the MetaForge team and
+community contributors — https://metaforge.app/arc-raiders (required for public
+use; contact them before any monetised use). The tab shows this attribution
+line as well.
+
 ## Saved state
 
 Favorites, notes, filters and the chosen region are stored as JSON:
@@ -142,7 +207,7 @@ Favorites, notes, filters and the chosen region are stored as JSON:
 
 A corrupt or missing file falls back to defaults without crashing; writes are
 atomic (temp file + rename). *Export JSON…* / *Import JSON…* on the Saved tab
-back up or restore favorites, notes, filters and region.
+back up or restore favorites, notes, trial links, filters and region.
 
 Stars/notes are keyed per element by `"<Map>::<Condition>::<start UTC>"`
 (e.g. `Pendola Pass::Ceasefire::2026-12-16T13:00:00Z`), so each day/time slot
@@ -156,11 +221,12 @@ first version (`"<Map>::<Condition>"`) are dropped on load.
 ```
 main.py                     entry point (`python3 main.py`)
 arc_conditions/
-  api.py                    fetch + 60 s in-memory cache + ApiError
+  api.py                    fetch + caches for map conditions (60 s) and trials (1 h) + ApiError
   core.py                   pure logic: parsing, region guess, filters, slots, formatting,
-                            filter summaries / empty-result explanations
-  store.py                  JSON persistence (favorites, notes, filters, region)
-  ui.py                     tkinter UI (Live now / Schedule / Saved tabs, note dialog)
+                            filter summaries, trials + trial/event link helpers
+  store.py                  JSON persistence (favorites, notes, trial links, filters, region)
+  trial_images.py           trial image download/cache + optional Pillow thumbnails
+  ui.py                     tkinter UI (Live now / Schedule / Saved ★ / Trials ⚑, dialogs)
   assets/icon.png           64x64 window icon (also used by the desktop entry)
 assets/
   arcraiders-conditions.desktop   optional Linux/KDE desktop entry
@@ -182,8 +248,10 @@ python3 -m unittest discover -s tests -t . -v
 - `test_ui.py` drives the real UI with a stub payload: it checks that every
   filter checkbox is visible and clickable at the default window size, performs
   real clicks to select a map + condition, verifies stars/notes are per
-  day/time slot, covers the empty-state explanations,
-  and verifies the X11 `WM_CLASS` / `_NET_WM_ICON` hints. It is skipped
+  day/time slot, covers the empty-state explanations, the Trials tab / week
+  selector / event↔trial linking dialogs, and verifies the X11 `WM_CLASS` /
+  `_NET_WM_ICON` hints. (Core/API tests also cover trial parsing, trial/event
+  link helpers, trials caching and the trial-image cache.) It is skipped
   automatically when Tk cannot open a display; on a headless machine run it
   with `xvfb-run -a python3 -m unittest tests.test_ui`.
 
@@ -195,6 +263,12 @@ python3 -m unittest discover -s tests -t . -v
   longer in the current API window”) until removed; they are not pruned
   automatically.
 - Icons are not rendered (SVG); see above.
+- Weekly-trial data and images come from MetaForge (community-maintained,
+  see attribution above), not from an official ARC Raiders endpoint; the API
+  only populates a map hint for a few trials (`map_condition` is always
+  empty), so trial → event planning is manual.
+- Trial thumbnails require Pillow (WebP); without it the Trials tab shows a
+  ⚑ placeholder.
 - Refresh relies on the upstream API staying reachable and on its current JSON
   shape; unexpected payloads are reported in the footer instead of crashing.
 

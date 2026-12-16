@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 import tkinter as tk
 from tkinter import ttk
 
-from arc_conditions import core, ui
+from arc_conditions import core, store, ui
 
 UTC = timezone.utc
 
@@ -39,9 +39,14 @@ class UiTests(unittest.TestCase):
         self.addCleanup(self._restore_env)
         self.moment = datetime.now(UTC)
         self.payload = self._make_payload()
-        self.app = ui.App(fetcher=lambda **kwargs: self.payload, autostart=False)
+        self.trials_payload = self._make_trials_payload()
+        self.app = ui.App(
+            fetcher=lambda **kwargs: self.payload,
+            trials_fetcher=lambda **kwargs: self.trials_payload,
+            autostart=False,
+        )
         self.addCleanup(self._destroy_app)
-        self.app._on_fetch_done(self.payload, None)
+        self.app._on_fetch_done(self.payload, None, self.trials_payload, None)
         self.app.update()
         self.app.update_idletasks()
 
@@ -83,6 +88,59 @@ class UiTests(unittest.TestCase):
                 entry("major", "Night Raid", "Stella Montis", -2 * hours, -hours),
                 entry("major", "Night Raid", "Stella Montis", 9 * hours, 10 * hours),
             ]
+        }
+
+    def _make_trials_payload(self) -> dict:
+        def trial(trial_id, name, kind="Damage", mult=5, maps=None, window_id=388774158):
+            return {
+                "id": f"weekly-trial:{trial_id}:1:{window_id}",
+                "trial_id": trial_id,
+                "name": name,
+                "image_url": f"https://static.example/{trial_id}.webp",
+                "guide_link": f"https://metaforge.app/arc-raiders/{trial_id}",
+                "type": kind,
+                "multiplier": mult,
+                "milestones": [1000, 2000, 3000],
+                "map_names": maps or [],
+            }
+
+        active = [
+            trial("hairpin", "Damage ARC using Hairpin", maps=["Spaceport"]),
+            trial("bastion", "Ride a Bastion", kind="DamageWhileStandingOnArc", mult=3),
+        ]
+        upcoming = [trial("anvil", "Damage ARC using Anvil", mult=2, window_id=939258325)]
+        data = [
+            {**item, "is_active": True, "upcoming": False, "window_id": 388774158}
+            for item in active
+        ] + [
+            {**item, "is_active": False, "upcoming": True, "window_id": 939258325}
+            for item in upcoming
+        ]
+        return {
+            "activeWindowEnd": 1797933600,
+            "nextWindowStart": 1797940800,
+            "currentSeason": 6,
+            "weeks": [
+                {
+                    "window_id": 388774158,
+                    "season": 6,
+                    "week": 11,
+                    "start": 1797336000,
+                    "end": 1797933600,
+                    "state": "active",
+                    "trials": active,
+                },
+                {
+                    "window_id": 939258325,
+                    "season": 6,
+                    "week": 12,
+                    "start": 1797940800,
+                    "end": 1798538400,
+                    "state": "upcoming",
+                    "trials": upcoming,
+                },
+            ],
+            "data": data,
         }
 
     # ----------------------------------------------------------- helpers
@@ -338,6 +396,144 @@ class UiTests(unittest.TestCase):
         self.assertIn(core.format_time_range(occurrence.start, occurrence.end), " ".join(self._texts(dialog)))
         dialog._cancel()
         self.app.update()
+
+    def _dialogs(self) -> list[tk.Toplevel]:
+        return [w for w in self.app.winfo_children() if isinstance(w, tk.Toplevel)]
+
+    def _live_occurrence(self) -> core.Occurrence:
+        now = self.app._now()
+        return next(o for o in self.app._occurrences if o.status(now) == "live")
+
+    def test_trials_tab_lists_current_week_and_switches_week(self):
+        self.app._notebook.select(3)
+        self.app.update()
+        self.assertEqual(self.app._current_tab, "trials")
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("WEEKLY TRIALS", joined)
+        self.assertIn("MetaForge", joined)
+        self.assertIn("Damage ARC using Hairpin", joined)
+        self.assertIn("Ride a Bastion", joined)
+        self.assertIn("2 trials", joined)
+        self.assertNotIn("Damage ARC using Anvil", joined)
+        labels = [self.app._week_label(w, self.app._now()) for w in self.app._trial_weeks]
+        self.assertEqual(len(labels), 2)
+        self.assertEqual(self.app._trial_week_var.get(), labels[0])
+        self.assertIn("this week", labels[0])
+        self.app._trial_week_var.set(labels[1])
+        self.app._on_trial_week_selected()
+        self.app.update()
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Damage ARC using Anvil", joined)
+        self.assertNotIn("Damage ARC using Hairpin", joined)
+
+    def test_attach_event_to_trial_from_trials_tab(self):
+        now = self.app._now()
+        target = core.apply_filters(self.app._occurrences, core.Filters(), now)[0]
+        trial = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
+        self.app._notebook.select(3)
+        self.app.update()
+        self.app.open_trial_event_picker(trial)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        self.assertIn(target.key, dialog._vars)
+        dialog._vars[target.key].set(True)
+        dialog._apply()
+        self.app.update()
+        self.assertEqual(self._dialogs(), [])
+        self.assertEqual(self.app._trial_links[trial.id]["events"], [target.key])
+        self.assertEqual(self.app._trial_links[trial.id]["name"], "Damage ARC using Hairpin")
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertIn(target.map_name, joined)
+        self.assertIn(target.condition_name, joined)
+        state = store.load_state()
+        self.assertIn(trial.id, state["trial_links"])
+        self.app._notebook.select(1)
+        self.app.update()
+        schedule_texts = " ".join(self._texts(self.app._schedule_body))
+        self.assertIn("⚑ Damage ARC using Hairpin", schedule_texts)
+        self.app.detach_trial_event(trial.id, target.key)
+        self.app.update()
+        self.assertNotIn(trial.id, self.app._trial_links)
+        schedule_texts = " ".join(self._texts(self.app._schedule_body))
+        self.assertNotIn("⚑ Damage ARC using Hairpin", schedule_texts)
+
+    def test_event_card_trial_dialog_toggles_links(self):
+        occurrence = self._live_occurrence()
+        hairpin = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
+        anvil = self.app._trials_feed.upcoming[0]
+        self.app.open_trial_link_dialog(occurrence.key)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        self.assertIn(hairpin.id, dialog._vars)
+        self.assertIn(anvil.id, dialog._vars)
+        dialog._vars[hairpin.id].set(True)
+        dialog._apply()
+        self.app.update()
+        self.assertEqual(self._dialogs(), [])
+        self.assertEqual(
+            core.occurrence_trial_ids(self.app._trial_links, occurrence.key), [hairpin.id]
+        )
+        self.app._notebook.select(0)
+        self.app.update()
+        live_texts = self._texts(self.app._live_body)
+        self.assertIn("⚑ Damage ARC using Hairpin", live_texts)
+        self.assertIn("⚑ Trials…", live_texts)
+        self.app.open_trial_link_dialog(occurrence.key)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        self.assertTrue(dialog._vars[hairpin.id].get())
+        dialog._vars[hairpin.id].set(False)
+        dialog._apply()
+        self.app.update()
+        self.assertEqual(core.occurrence_trial_ids(self.app._trial_links, occurrence.key), [])
+        self.assertNotIn(hairpin.id, self.app._trial_links)
+
+    def test_trial_links_with_unknown_trials_use_saved_snapshot(self):
+        occurrence = self._live_occurrence()
+        self.app._save_trial_links(
+            {
+                "weekly-trial:old:1:111": {
+                    "name": "Old Week Trial",
+                    "image_url": "",
+                    "events": [occurrence.key],
+                },
+                "weekly-trial:gone:2:222": {
+                    "name": "Vanished Trial",
+                    "image_url": "",
+                    "events": [occurrence.key],
+                },
+            }
+        )
+        self.app.update()
+        self.app._notebook.select(3)
+        self.app.update()
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("PLANNED FROM EARLIER WEEKS", joined)
+        self.assertIn("Old Week Trial", joined)
+        self.assertIn("Vanished Trial", joined)
+        self.app._notebook.select(1)
+        self.app.update()
+        schedule_texts = " ".join(self._texts(self.app._schedule_body))
+        self.assertIn("⚑ Old Week Trial", schedule_texts)
+        self.assertIn("⚑ Vanished Trial", schedule_texts)
+
+    def test_trials_tab_error_state_when_feed_missing(self):
+        def failing(**kwargs):
+            raise RuntimeError("trials down")
+
+        broken = ui.App(
+            fetcher=lambda **kwargs: self.payload,
+            trials_fetcher=failing,
+            autostart=False,
+        )
+        self.addCleanup(broken.destroy)
+        broken._on_fetch_done(self.payload, None, None, "trials down")
+        broken.update()
+        broken._notebook.select(3)
+        broken.update()
+        joined = " ".join(self._texts(broken._trials_body))
+        self.assertIn("Could not load weekly trials", joined)
+        self.assertIn("trials down", joined)
 
     def test_live_next_line_marks_items_outside_the_window(self):
         self.app._window_var.set("6h")

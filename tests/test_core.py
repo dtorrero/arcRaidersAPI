@@ -642,6 +642,261 @@ class WindowAndExplanationTests(unittest.TestCase):
         )
 
 
+def make_trials_payload() -> dict:
+    active_one = {
+        "id": "weekly-trial:hair:337:388774158",
+        "trial_id": "hair",
+        "name": "Damage ARC using Hairpin",
+        "image_url": "https://static.example/hairpin.webp",
+        "guide_link": "https://metaforge.app/arc-raiders/damage-arc-using-hairpin",
+        "type": "Damage",
+        "multiplier": 5,
+        "milestones": [1000, 2000, 3000],
+        "map_names": ["Spaceport"],
+        "is_active": True,
+        "upcoming": False,
+        "window_id": 388774158,
+        "window_start": 1797336000,
+        "window_end": 1797933600,
+    }
+    active_two = {
+        "id": "weekly-trial:bastion:737:388774158",
+        "trial_id": "bastion",
+        "name": "Deal Damage to ARC while riding a Bastion",
+        "image_url": "https://static.example/bastion.webp",
+        "type": "DamageWhileStandingOnArc",
+        "multiplier": 3,
+        "milestones": [1000, 2000, 3000],
+        "is_active": True,
+        "upcoming": False,
+        "window_id": 388774158,
+        "window_start": 1797336000,
+        "window_end": 1797933600,
+    }
+    upcoming_one = {
+        "id": "weekly-trial:anvil:161:939258325",
+        "trial_id": "anvil",
+        "name": "Damage ARC using Anvil",
+        "image_url": "https://static.example/anvil.webp",
+        "type": "Damage",
+        "multiplier": 3,
+        "milestones": [1000, 2000, 3000],
+        "is_active": False,
+        "upcoming": True,
+        "window_id": 939258325,
+        "window_start": 1797940800,
+        "window_end": 1798538400,
+    }
+    catalog = {
+        "id": "weekly-trial:catalog",
+        "trial_id": "catalog",
+        "name": "Catalog Trial",
+        "image_url": "",
+        "is_active": False,
+        "upcoming": False,
+    }
+    return {
+        "activeWindowEnd": 1797933600,
+        "nextWindowStart": 1797940800,
+        "currentSeason": 6,
+        "weeks": [
+            {
+                "window_id": 111,
+                "season": 6,
+                "week": 10,
+                "start": 1796721600,
+                "end": 1797336000,
+                "state": "past",
+                "projected": False,
+                "trials": [
+                    {
+                        "id": "weekly-trial:old:1:111",
+                        "trial_id": "old",
+                        "name": "Old Trial",
+                        "image_url": "https://static.example/old.webp",
+                    }
+                ],
+            },
+            {
+                "window_id": 388774158,
+                "season": 6,
+                "week": 11,
+                "start": 1797336000,
+                "end": 1797933600,
+                "state": "active",
+                "projected": False,
+                "trials": [
+                    {
+                        "id": active_one["id"],
+                        "trial_id": "hair",
+                        "name": active_one["name"],
+                        "image_url": active_one["image_url"],
+                        "guide_link": active_one["guide_link"],
+                        "type": "Damage",
+                        "multiplier": 5,
+                        "milestones": [1000, 2000, 3000],
+                        "map_names": ["Spaceport"],
+                    },
+                    {
+                        "id": active_two["id"],
+                        "trial_id": "bastion",
+                        "name": active_two["name"],
+                        "image_url": active_two["image_url"],
+                        "type": "DamageWhileStandingOnArc",
+                        "multiplier": 3,
+                        "milestones": [1000, 2000, 3000],
+                    },
+                ],
+            },
+            {
+                "window_id": 939258325,
+                "season": 6,
+                "week": 12,
+                "start": 1797940800,
+                "end": 1798538400,
+                "state": "upcoming",
+                "projected": False,
+                "trials": [
+                    {
+                        "id": upcoming_one["id"],
+                        "trial_id": "anvil",
+                        "name": upcoming_one["name"],
+                        "image_url": upcoming_one["image_url"],
+                        "type": "Damage",
+                        "multiplier": 3,
+                        "milestones": [1000, 2000, 3000],
+                    }
+                ],
+            },
+        ],
+        "data": [active_one, active_two, upcoming_one, catalog, "not a dict"],
+    }
+
+
+class TrialsTests(unittest.TestCase):
+    def setUp(self):
+        self.feed = core.normalize_trials(make_trials_payload())
+
+    def test_epoch_seconds(self):
+        expected = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
+        self.assertEqual(core.epoch_seconds(1797933600), expected)
+        self.assertEqual(core.epoch_seconds(1797933600000), expected)
+        self.assertIsNone(core.epoch_seconds(None))
+        self.assertIsNone(core.epoch_seconds("nope"))
+        self.assertIsNone(core.epoch_seconds(0))
+        self.assertIsNone(core.epoch_seconds(-5))
+
+    def test_normalize_trials_active_upcoming_and_fields(self):
+        self.assertEqual(
+            [trial.name for trial in self.feed.active],
+            ["Damage ARC using Hairpin", "Deal Damage to ARC while riding a Bastion"],
+        )
+        self.assertEqual([trial.name for trial in self.feed.upcoming], ["Damage ARC using Anvil"])
+        self.assertEqual(self.feed.active_window_end, datetime(2026, 12, 22, 10, 0, tzinfo=UTC))
+        self.assertEqual(self.feed.next_window_start, datetime(2026, 12, 22, 12, 0, tzinfo=UTC))
+        hairpin = next(trial for trial in self.feed.active if trial.trial_id == "hair")
+        self.assertEqual(hairpin.id, "weekly-trial:hair:337:388774158")
+        self.assertEqual(hairpin.type, "Damage")
+        self.assertAlmostEqual(hairpin.multiplier, 5.0)
+        self.assertEqual(hairpin.milestones, (1000, 2000, 3000))
+        self.assertEqual(hairpin.map_names, ("Spaceport",))
+        self.assertEqual(hairpin.image_url, "https://static.example/hairpin.webp")
+        self.assertEqual(
+            hairpin.guide_link, "https://metaforge.app/arc-raiders/damage-arc-using-hairpin"
+        )
+        self.assertEqual((hairpin.season, hairpin.week), (6, 11))
+        self.assertEqual(hairpin.window_start, datetime(2026, 12, 15, 12, 0, tzinfo=UTC))
+        self.assertEqual(hairpin.window_end, datetime(2026, 12, 22, 10, 0, tzinfo=UTC))
+        self.assertEqual(hairpin.state, "active")
+
+    def test_normalize_trials_weeks_and_lookup(self):
+        self.assertEqual(
+            [(week.season, week.week, week.state) for week in self.feed.weeks],
+            [(6, 10, "past"), (6, 11, "active"), (6, 12, "upcoming")],
+        )
+        self.assertEqual([week.key for week in self.feed.weeks], ["6-10", "6-11", "6-12"])
+        self.assertEqual(len(self.feed.weeks[1].trials), 2)
+        self.assertIn("weekly-trial:old:1:111", self.feed.by_id)
+        self.assertIn("weekly-trial:anvil:161:939258325", self.feed.by_id)
+        self.assertIn("weekly-trial:catalog", self.feed.by_id)
+        self.assertNotIn("weekly-trial:catalog", [trial.id for trial in self.feed.active])
+
+    def test_normalize_trials_rejects_bad_payloads(self):
+        with self.assertRaises(ValueError):
+            core.normalize_trials({})
+        with self.assertRaises(ValueError):
+            core.normalize_trials([])  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            core.normalize_trials({"data": {}, "weeks": "nope"})
+        self.assertEqual(core.normalize_trials({"weeks": []}).active, ())
+
+
+class TrialLinkTests(unittest.TestCase):
+    def setUp(self):
+        feed = core.normalize_trials(make_trials_payload())
+        self.hairpin = next(trial for trial in feed.active if trial.trial_id == "hair")
+        self.bastion = next(trial for trial in feed.active if trial.trial_id == "bastion")
+        self.early = occ("Pendola Pass", "Snowblind", "major", NOW)
+        self.later = occ("Buried City", "Bird City", "minor", NOW + timedelta(hours=2))
+
+    def test_link_unlink_and_lookup(self):
+        links: dict = {}
+        links = core.link_trial_event(links, self.hairpin, self.later.key)
+        links = core.link_trial_event(links, self.hairpin, self.early.key)
+        links = core.link_trial_event(links, self.hairpin, self.early.key)
+        self.assertEqual(list(links), [self.hairpin.id])
+        self.assertEqual(links[self.hairpin.id]["name"], self.hairpin.name)
+        self.assertEqual(links[self.hairpin.id]["image_url"], self.hairpin.image_url)
+        self.assertEqual(links[self.hairpin.id]["events"], [self.early.key, self.later.key])
+        self.assertEqual(core.trial_events(links, self.hairpin.id), [self.early.key, self.later.key])
+        self.assertEqual(core.occurrence_trial_ids(links, self.early.key), [self.hairpin.id])
+        self.assertEqual(core.occurrence_trial_ids(links, "unknown"), [])
+
+        links = core.link_trial_event(links, self.bastion, self.early.key)
+        self.assertEqual(
+            sorted(core.occurrence_trial_ids(links, self.early.key)),
+            sorted([self.hairpin.id, self.bastion.id]),
+        )
+        links = core.unlink_trial_event(links, self.hairpin.id, self.early.key)
+        self.assertEqual(core.trial_events(links, self.hairpin.id), [self.later.key])
+        links = core.unlink_trial_event(links, self.hairpin.id, self.later.key)
+        self.assertNotIn(self.hairpin.id, links)
+        self.assertNotIn("missing", core.unlink_trial_event(links, "missing", self.early.key))
+
+    def test_set_occurrence_trials_replaces_selection(self):
+        links = core.link_trial_event({}, self.hairpin, self.later.key)
+        links = core.set_occurrence_trials(
+            links,
+            self.early.key,
+            {self.bastion.id: {"name": self.bastion.name, "image_url": self.bastion.image_url}},
+        )
+        self.assertEqual(core.occurrence_trial_ids(links, self.early.key), [self.bastion.id])
+        self.assertEqual(core.trial_events(links, self.hairpin.id), [self.later.key])
+        links = core.set_occurrence_trials(
+            links,
+            self.early.key,
+            {self.hairpin.id: {"name": "Renamed", "image_url": "https://static.example/new.webp"}},
+        )
+        self.assertEqual(core.occurrence_trial_ids(links, self.early.key), [self.hairpin.id])
+        self.assertEqual(core.trial_events(links, self.bastion.id), [])
+        self.assertNotIn(self.bastion.id, links)
+        self.assertEqual(links[self.hairpin.id]["name"], "Renamed")
+        self.assertEqual(links[self.hairpin.id]["image_url"], "https://static.example/new.webp")
+        self.assertEqual(core.trial_events(links, self.hairpin.id), [self.early.key, self.later.key])
+        links = core.set_occurrence_trials(links, self.later.key, {})
+        links = core.set_occurrence_trials(links, self.early.key, {})
+        self.assertEqual(links, {})
+
+    def test_sort_occurrence_keys_and_edge_cases(self):
+        keys = [self.later.key, "garbage", self.early.key]
+        self.assertEqual(
+            core.sort_occurrence_keys(keys), [self.early.key, self.later.key, "garbage"]
+        )
+        self.assertEqual(core.trial_events({}, "missing"), [])
+        self.assertEqual(core.trial_events({"t": {"events": "bad"}}, "t"), [])
+        self.assertEqual(core.occurrence_trial_ids({}, self.early.key), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

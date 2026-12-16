@@ -641,3 +641,356 @@ def data_horizon(occurrences: Iterable[Occurrence]) -> datetime | None:
 
 
 
+
+
+# ------------------------------------------------------------- weekly trials
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _float_or_none(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
+def epoch_seconds(value: Any) -> datetime | None:
+    """Convert an epoch-seconds (or milliseconds) value to an aware UTC datetime."""
+    number = _float_or_none(value)
+    if number is None or number <= 0:
+        return None
+    if number > 10**11:  # milliseconds
+        number /= 1000.0
+    try:
+        return datetime.fromtimestamp(number, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+@dataclass(frozen=True)
+class Trial:
+    """One weekly trial (a row in the Trials tab)."""
+
+    id: str
+    trial_id: str
+    name: str
+    type: str = ""
+    multiplier: float | None = None
+    milestones: tuple[int, ...] = ()
+    image_url: str = ""
+    guide_link: str = ""
+    map_names: tuple[str, ...] = ()
+    season: int | None = None
+    week: int | None = None
+    window_start: datetime | None = None
+    window_end: datetime | None = None
+    state: str = "catalog"
+
+
+@dataclass(frozen=True)
+class TrialWeek:
+    season: int | None
+    week: int | None
+    start: datetime | None
+    end: datetime | None
+    state: str
+    trials: tuple[Trial, ...]
+
+    @property
+    def key(self) -> str:
+        if self.season is not None and self.week is not None:
+            return f"{self.season}-{self.week}"
+        return self.state
+
+
+@dataclass(frozen=True)
+class TrialFeed:
+    active: tuple[Trial, ...]
+    upcoming: tuple[Trial, ...]
+    weeks: tuple[TrialWeek, ...]
+    active_window_end: datetime | None
+    next_window_start: datetime | None
+    by_id: Mapping[str, Trial]
+
+
+def _parse_trial(
+    item: Any,
+    *,
+    state: str,
+    season: int | None = None,
+    week: int | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+) -> Trial | None:
+    if not isinstance(item, Mapping):
+        return None
+    identifier = str(item.get("id") or item.get("trial_id") or "").strip()
+    name = str(item.get("name") or "").strip()
+    if not identifier or not name:
+        return None
+    milestones: tuple[int, ...] = ()
+    raw_milestones = item.get("milestones")
+    if isinstance(raw_milestones, (list, tuple)):
+        milestones = tuple(
+            int(value)
+            for value in raw_milestones
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        )
+    map_names: tuple[str, ...] = ()
+    raw_maps = item.get("map_names")
+    if isinstance(raw_maps, (list, tuple)):
+        map_names = tuple(
+            str(value).strip()
+            for value in raw_maps
+            if isinstance(value, str) and value.strip()
+        )
+    return Trial(
+        id=identifier,
+        trial_id=str(item.get("trial_id") or identifier),
+        name=name,
+        type=str(item.get("type") or "").strip(),
+        multiplier=_float_or_none(item.get("multiplier")),
+        milestones=milestones,
+        image_url=str(item.get("image_url") or "").strip(),
+        guide_link=str(item.get("guide_link") or "").strip(),
+        map_names=map_names,
+        season=season,
+        week=week,
+        window_start=window_start,
+        window_end=window_end,
+        state=state,
+    )
+
+
+def normalize_trials(payload: Mapping[str, Any]) -> TrialFeed:
+    """Flatten the MetaForge weekly-trials payload into trials and weeks."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("trials payload is not a mapping")
+    raw_data = payload.get("data")
+    raw_weeks = payload.get("weeks")
+    if not isinstance(raw_data, list) and not isinstance(raw_weeks, list):
+        raise ValueError("trials payload has neither 'data' nor 'weeks' list")
+
+    weeks: list[TrialWeek] = []
+    window_index: dict[int, tuple[int | None, int | None, datetime | None, datetime | None]] = {}
+    if isinstance(raw_weeks, list):
+        for raw_week in raw_weeks:
+            if not isinstance(raw_week, Mapping):
+                continue
+            season = _int_or_none(raw_week.get("season"))
+            week_number = _int_or_none(raw_week.get("week"))
+            start = epoch_seconds(raw_week.get("start"))
+            end = epoch_seconds(raw_week.get("end"))
+            state = str(raw_week.get("state") or "upcoming").strip().lower()
+            trials: list[Trial] = []
+            raw_trials = raw_week.get("trials")
+            if isinstance(raw_trials, list):
+                for item in raw_trials:
+                    trial = _parse_trial(
+                        item,
+                        state=state,
+                        season=season,
+                        week=week_number,
+                        window_start=start,
+                        window_end=end,
+                    )
+                    if trial is not None:
+                        trials.append(trial)
+            trials.sort(key=lambda trial: trial.name.casefold())
+            weeks.append(
+                TrialWeek(
+                    season=season,
+                    week=week_number,
+                    start=start,
+                    end=end,
+                    state=state,
+                    trials=tuple(trials),
+                )
+            )
+            window_id = _int_or_none(raw_week.get("window_id"))
+            if window_id is not None:
+                window_index[window_id] = (season, week_number, start, end)
+    weeks.sort(key=lambda week: week.start or datetime.max.replace(tzinfo=timezone.utc))
+
+    active: list[Trial] = []
+    upcoming: list[Trial] = []
+    by_id: dict[str, Trial] = {}
+    for week in weeks:
+        for trial in week.trials:
+            by_id.setdefault(trial.id, trial)
+    if isinstance(raw_data, list):
+        for item in raw_data:
+            if not isinstance(item, Mapping):
+                continue
+            state = (
+                "active"
+                if item.get("is_active")
+                else ("upcoming" if item.get("upcoming") else "catalog")
+            )
+            window_id = _int_or_none(item.get("window_id"))
+            meta = window_index.get(window_id) if window_id is not None else None
+            if meta is not None:
+                season, week_number, start, end = meta
+            else:
+                season = week_number = None
+                start = epoch_seconds(item.get("window_start"))
+                end = epoch_seconds(item.get("window_end"))
+            trial = _parse_trial(
+                item,
+                state=state,
+                season=season,
+                week=week_number,
+                window_start=start,
+                window_end=end,
+            )
+            if trial is None:
+                continue
+            if state == "active":
+                active.append(trial)
+            elif state == "upcoming":
+                upcoming.append(trial)
+            by_id[trial.id] = trial
+    active.sort(key=lambda trial: trial.name.casefold())
+    upcoming.sort(key=lambda trial: trial.name.casefold())
+    return TrialFeed(
+        active=tuple(active),
+        upcoming=tuple(upcoming),
+        weeks=tuple(weeks),
+        active_window_end=epoch_seconds(payload.get("activeWindowEnd")),
+        next_window_start=epoch_seconds(payload.get("nextWindowStart")),
+        by_id=by_id,
+    )
+
+
+# ----------------------------------------------- trial <-> event plan links
+
+
+def _clone_trial_links(links: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    cloned: dict[str, dict[str, Any]] = {}
+    if not isinstance(links, Mapping):
+        return cloned
+    for trial_id, entry in links.items():
+        if not isinstance(trial_id, str) or not trial_id or not isinstance(entry, Mapping):
+            continue
+        events = entry.get("events")
+        cloned[trial_id] = {
+            "name": str(entry.get("name") or ""),
+            "image_url": str(entry.get("image_url") or ""),
+            "events": [str(key) for key in events] if isinstance(events, (list, tuple)) else [],
+        }
+    return cloned
+
+
+def link_trial_event(
+    links: Mapping[str, Any], trial: Trial, occurrence_key: str
+) -> dict[str, dict[str, Any]]:
+    """Return a copy of ``links`` with ``occurrence_key`` attached to ``trial``."""
+    updated = _clone_trial_links(links)
+    entry = updated.setdefault(
+        trial.id, {"name": trial.name, "image_url": trial.image_url, "events": []}
+    )
+    entry["name"] = trial.name
+    entry["image_url"] = trial.image_url
+    if occurrence_key not in entry["events"]:
+        entry["events"].append(occurrence_key)
+        entry["events"] = sort_occurrence_keys(entry["events"])
+    return updated
+
+
+def unlink_trial_event(
+    links: Mapping[str, Any], trial_id: str, occurrence_key: str
+) -> dict[str, dict[str, Any]]:
+    """Return a copy of ``links`` without ``occurrence_key`` on ``trial_id``."""
+    updated = _clone_trial_links(links)
+    entry = updated.get(trial_id)
+    if entry is None:
+        return updated
+    entry["events"] = [key for key in entry["events"] if key != occurrence_key]
+    if not entry["events"]:
+        updated.pop(trial_id, None)
+    return updated
+
+
+def set_occurrence_trials(
+    links: Mapping[str, Any],
+    occurrence_key: str,
+    selected: Mapping[str, Mapping[str, str]],
+) -> dict[str, dict[str, Any]]:
+    """Replace which trials are attached to one occurrence.
+
+    ``selected`` maps trial id -> {"name": ..., "image_url": ...} for the trials
+    that should be linked to ``occurrence_key``; every other link of that
+    occurrence is removed.
+    """
+    updated = _clone_trial_links(links)
+    for trial_id in list(updated):
+        remaining = [key for key in updated[trial_id]["events"] if key != occurrence_key]
+        if remaining:
+            updated[trial_id]["events"] = remaining
+        else:
+            updated.pop(trial_id)
+    for trial_id, meta in selected.items():
+        if not isinstance(trial_id, str) or not trial_id:
+            continue
+        entry = updated.setdefault(trial_id, {"name": "", "image_url": "", "events": []})
+        entry["name"] = str(meta.get("name") or entry["name"] or trial_id)
+        entry["image_url"] = str(meta.get("image_url") or entry["image_url"] or "")
+        if occurrence_key not in entry["events"]:
+            entry["events"].append(occurrence_key)
+            entry["events"] = sort_occurrence_keys(entry["events"])
+    return updated
+
+
+def trial_events(links: Mapping[str, Any], trial_id: str) -> list[str]:
+    """Occurrence keys planned for ``trial_id``, sorted chronologically."""
+    entry = (links or {}).get(trial_id)
+    if not isinstance(entry, Mapping):
+        return []
+    events = entry.get("events")
+    if not isinstance(events, (list, tuple)):
+        return []
+    return sort_occurrence_keys([key for key in events if isinstance(key, str)])
+
+
+def occurrence_trial_ids(links: Mapping[str, Any], occurrence_key: str) -> list[str]:
+    """Trial ids attached to ``occurrence_key`` (in link order)."""
+    found: list[str] = []
+    if not isinstance(links, Mapping):
+        return found
+    for trial_id, entry in links.items():
+        if isinstance(entry, Mapping) and occurrence_key in (entry.get("events") or []):
+            found.append(str(trial_id))
+    return found
+
+
+def sort_occurrence_keys(keys: Iterable[str]) -> list[str]:
+    """Sort occurrence keys by their start time (unparsable keys last)."""
+
+    def sort_key(key: str) -> tuple:
+        try:
+            _, _, start = split_occurrence_key(key)
+        except ValueError:
+            return (1, 0.0, str(key))
+        return (0, start.timestamp(), str(key))
+
+    return sorted(keys, key=sort_key)

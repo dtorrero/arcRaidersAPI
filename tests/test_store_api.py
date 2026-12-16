@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from arc_conditions import api, core, store
+from arc_conditions import api, core, store, trial_images
 
 
 class StoreTests(unittest.TestCase):
@@ -38,6 +38,7 @@ class StoreTests(unittest.TestCase):
         self.assertIsNone(state["region"])
         self.assertEqual(state["favorites"], [])
         self.assertEqual(state["notes"], {})
+        self.assertEqual(state["trial_links"], {})
         self.assertEqual(state["filters"], core.Filters().to_dict())
 
         key_a = "Buried City::Bird City::2026-12-16T04:00:00Z"
@@ -62,6 +63,51 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(cleaned["filters"]["window"], "all")
         self.assertEqual(store.sanitize_state("garbage"), store.default_state())
 
+    def test_sanitize_trial_links(self):
+        key_a = "Buried City::Bird City::2026-12-16T04:00:00Z"
+        key_b = "Pendola Pass::Snowblind::2026-12-16T05:00:00Z"
+        trial_id = "weekly-trial:hair:337:388774158"
+        cleaned = store.sanitize_state(
+            {
+                "trial_links": {
+                    trial_id: {
+                        "name": "Hairpin",
+                        "image_url": "https://static.example/h.webp",
+                        "events": [key_b, key_a, key_a, "Legacy::Pair", 5],
+                    },
+                    "no-events": {"name": "No events", "image_url": "", "events": ["bad"]},
+                    "bad-entry": "nope",
+                    7: {"events": [key_a]},
+                }
+            }
+        )
+        self.assertEqual(list(cleaned["trial_links"]), [trial_id])
+        entry = cleaned["trial_links"][trial_id]
+        self.assertEqual(entry["name"], "Hairpin")
+        self.assertEqual(entry["image_url"], "https://static.example/h.webp")
+        self.assertEqual(entry["events"], sorted([key_a, key_b]))
+        self.assertEqual(store.sanitize_state({})["trial_links"], {})
+        self.assertEqual(store.sanitize_state({"trial_links": "junk"})["trial_links"], {})
+
+    def test_cache_dir_per_platform(self):
+        self.assertEqual(
+            store.cache_dir(env={"XDG_CACHE_HOME": "/tmp/cache"}, platform="linux", home="/home/u"),
+            Path("/tmp/cache/arcraiders-map-conditions"),
+        )
+        self.assertEqual(
+            store.cache_dir(env={}, platform="linux", home="/home/u"),
+            Path("/home/u/.cache/arcraiders-map-conditions"),
+        )
+        self.assertEqual(
+            store.cache_dir(env={}, platform="darwin", home="/Users/u"),
+            Path("/Users/u/Library/Caches/arcraiders-map-conditions"),
+        )
+        self.assertTrue(
+            str(store.cache_dir(env={}, platform="win32", home="/home/u")).endswith(
+                "arcraiders-map-conditions"
+            )
+        )
+
     def test_load_missing_and_corrupt_files(self):
         missing = self.tmp / "missing.json"
         self.assertEqual(store.load_state(missing), store.default_state())
@@ -76,6 +122,13 @@ class StoreTests(unittest.TestCase):
         key = "Pendola Pass::Snowblind::2026-12-16T05:00:00Z"
         state["favorites"] = [key]
         state["notes"] = {key: "bring a rifle"}
+        state["trial_links"] = {
+            "weekly-trial:hair:337:388774158": {
+                "name": "Damage ARC using Hairpin",
+                "image_url": "https://static.example/hairpin.webp",
+                "events": [key],
+            }
+        }
         state["filters"] = core.Filters(kind="major", window="24h").to_dict()
         written = store.save_state(state, path)
         self.assertEqual(written, path)
@@ -191,11 +244,111 @@ class ApiTests(unittest.TestCase):
             api.fetch_conditions(opener=self.fake_opener(error=custom))
         self.assertIs(ctx.exception, custom)
 
+    def _trials_opener(self, payload: dict | None = None, body: bytes | str | None = None, error: Exception | None = None):
+        def opener(url: str, timeout: float) -> bytes:
+            self.calls.append((url, timeout))
+            if error is not None:
+                raise error
+            if body is not None:
+                return body
+            return json.dumps(payload or {"data": []}).encode("utf-8")
+
+        return opener
+
+    def test_fetch_trials_parses_and_caches(self):
+        payload = {"data": [{"id": "weekly-trial:x", "name": "X"}], "weeks": []}
+        opener = self._trials_opener(payload=payload)
+        first = api.fetch_trials(opener=opener)
+        self.assertEqual(first, payload)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], api.TRIALS_URL)
+        second = api.fetch_trials(opener=opener)
+        self.assertIs(second, first)
+        self.assertEqual(len(self.calls), 1)
+        api.fetch_trials(opener=opener, force=True)
+        self.assertEqual(len(self.calls), 2)
+        api.fetch_trials(opener=opener, ttl=0)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_fetch_trials_errors_and_cache_clearing(self):
+        with self.assertRaises(api.ApiError):
+            api.fetch_trials(opener=self._trials_opener(body=b"not json"))
+        with self.assertRaises(api.ApiError):
+            api.fetch_trials(opener=self._trials_opener(body=b'{"data": {}}'))
+        with self.assertRaises(api.ApiError):
+            api.fetch_trials(opener=self._trials_opener(body=b'{"weeks": []}'))
+        with self.assertRaises(api.ApiError):
+            api.fetch_trials(opener=self._trials_opener(error=OSError("down")))
+        payload = {"data": []}
+        opener = self._trials_opener(payload=payload)
+        before = len(self.calls)
+        api.fetch_trials(opener=opener)
+        api.fetch_conditions(opener=self.fake_opener())
+        self.assertEqual(len(self.calls), before + 2)
+        api.clear_cache()
+        api.fetch_trials(opener=opener)
+        api.fetch_conditions(opener=self.fake_opener())
+        self.assertEqual(len(self.calls), before + 4)
+
     def test_failed_fetch_does_not_populate_cache(self):
         with self.assertRaises(api.ApiError):
             api.fetch_conditions(opener=self.fake_opener(body=b"oops"))
         payload = api.fetch_conditions(opener=self.fake_opener())
         self.assertEqual(payload, self.PAYLOAD)
+
+
+class TrialImageTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.directory = Path(self._tmp.name)
+
+    def test_cache_file_is_deterministic(self):
+        first = trial_images.cache_file("https://static.example/a.webp", self.directory)
+        second = trial_images.cache_file("https://static.example/a.webp", self.directory)
+        other = trial_images.cache_file("https://static.example/b.webp", self.directory)
+        self.assertEqual(first, second)
+        self.assertNotEqual(first, other)
+        self.assertEqual(first.parent, self.directory)
+        self.assertTrue(first.name.endswith(".webp"))
+
+    def test_download_missing_caches_and_skips_existing(self):
+        calls: list[str] = []
+
+        def opener(url: str, timeout: float) -> bytes:
+            calls.append(url)
+            if url.endswith("broken.webp"):
+                raise OSError("boom")
+            return b"RIFF-fake-webp"
+
+        downloaded = trial_images.download_missing(
+            [
+                "https://static.example/ok.webp",
+                "https://static.example/ok.webp",
+                "https://static.example/broken.webp",
+                "",
+                "not-a-url",
+            ],
+            directory=self.directory,
+            opener=opener,
+        )
+        self.assertEqual(downloaded, ["https://static.example/ok.webp"])
+        self.assertEqual(calls.count("https://static.example/ok.webp"), 1)
+        self.assertTrue(
+            trial_images.cache_file("https://static.example/ok.webp", self.directory).exists()
+        )
+        calls.clear()
+        downloaded = trial_images.download_missing(
+            ["https://static.example/ok.webp"], directory=self.directory, opener=opener
+        )
+        self.assertEqual(downloaded, [])
+        self.assertEqual(calls, [])
+
+    def test_photo_cache_returns_none_for_missing_files(self):
+        cache = trial_images.PhotoCache(self.directory)
+        self.assertIsNone(cache.get("", (20, 20)))
+        self.assertIsNone(cache.get("https://static.example/missing.webp", (20, 20)))
+        self.assertIsInstance(trial_images.pillow_available(), bool)
 
 
 if __name__ == "__main__":

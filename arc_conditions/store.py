@@ -13,7 +13,7 @@ from .core import REGIONS, Filters, is_occurrence_key
 
 APP_DIR_NAME = "arcraiders-map-conditions"
 STATE_FILENAME = "state.json"
-STATE_VERSION = 1
+STATE_VERSION = 2
 
 
 class StateError(RuntimeError):
@@ -26,6 +26,7 @@ def default_state() -> dict[str, Any]:
         "region": None,
         "favorites": [],
         "notes": {},
+        "trial_links": {},
         "filters": Filters().to_dict(),
     }
 
@@ -56,6 +57,47 @@ def state_path(
     return config_dir(env=env, platform=platform, home=home) / STATE_FILENAME
 
 
+def cache_dir(
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    home: str | None = None,
+) -> Path:
+    """Platform-appropriate cache folder for the app (trial images, …)."""
+    environment = os.environ if env is None else env
+    sys_platform = sys.platform if platform is None else platform
+    home_path = Path(home) if home else Path.home()
+    if sys_platform.startswith("win"):
+        base = Path(environment.get("LOCALAPPDATA") or home_path / "AppData" / "Local")
+    elif sys_platform == "darwin":
+        base = home_path / "Library" / "Caches"
+    else:
+        base = Path(environment.get("XDG_CACHE_HOME") or home_path / ".cache")
+    return base / APP_DIR_NAME
+
+
+def _sanitize_trial_links(raw: Any) -> dict[str, dict[str, Any]]:
+    cleaned: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw, Mapping):
+        return cleaned
+    for trial_id, entry in raw.items():
+        if not isinstance(trial_id, str) or not trial_id or not isinstance(entry, Mapping):
+            continue
+        events: list[str] = []
+        raw_events = entry.get("events")
+        if isinstance(raw_events, (list, tuple)):
+            for item in raw_events:
+                if isinstance(item, str) and is_occurrence_key(item) and item not in events:
+                    events.append(item)
+        if not events:
+            continue
+        cleaned[trial_id] = {
+            "name": str(entry.get("name") or ""),
+            "image_url": str(entry.get("image_url") or ""),
+            "events": sorted(events),
+        }
+    return cleaned
+
+
 def sanitize_state(raw: Any) -> dict[str, Any]:
     """Return a valid state dict, keeping whatever usable parts ``raw`` has."""
     state = default_state()
@@ -83,6 +125,7 @@ def sanitize_state(raw: Any) -> dict[str, Any]:
             ):
                 clean_notes[key] = text
         state["notes"] = clean_notes
+    state["trial_links"] = _sanitize_trial_links(raw.get("trial_links"))
     state["filters"] = Filters.from_dict(raw.get("filters")).to_dict()
     return state
 
