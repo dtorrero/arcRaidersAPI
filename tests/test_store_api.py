@@ -40,17 +40,24 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(state["notes"], {})
         self.assertEqual(state["filters"], core.Filters().to_dict())
 
+        key_a = "Buried City::Bird City::2026-12-16T04:00:00Z"
+        key_b = "Pendola Pass::Snowblind::2026-12-16T05:00:00Z"
         cleaned = store.sanitize_state(
             {
                 "region": "mars",
-                "favorites": ["A::B", "", 5, "A::B", "C::D"],
-                "notes": {"A::B": " note ", "C::D": "   ", 7: "x"},
+                "favorites": [key_a, "", 5, key_a, key_b, "Legacy::Pair"],
+                "notes": {
+                    key_a: " note ",
+                    key_b: "   ",
+                    "Legacy::Pair": "old pair note",
+                    7: "x",
+                },
                 "filters": {"kind": "major", "window": "all"},
             }
         )
         self.assertIsNone(cleaned["region"])
-        self.assertEqual(cleaned["favorites"], ["A::B", "C::D"])
-        self.assertEqual(cleaned["notes"], {"A::B": " note "})
+        self.assertEqual(cleaned["favorites"], [key_a, key_b])
+        self.assertEqual(cleaned["notes"], {key_a: " note "})
         self.assertEqual(cleaned["filters"]["kind"], "major")
         self.assertEqual(cleaned["filters"]["window"], "all")
         self.assertEqual(store.sanitize_state("garbage"), store.default_state())
@@ -66,8 +73,9 @@ class StoreTests(unittest.TestCase):
         path = self.tmp / "nested" / "state.json"
         state = store.default_state()
         state["region"] = "europe"
-        state["favorites"] = ["Pendola Pass::Snowblind"]
-        state["notes"] = {"Pendola Pass::Snowblind": "bring a rifle"}
+        key = "Pendola Pass::Snowblind::2026-12-16T05:00:00Z"
+        state["favorites"] = [key]
+        state["notes"] = {key: "bring a rifle"}
         state["filters"] = core.Filters(kind="major", window="24h").to_dict()
         written = store.save_state(state, path)
         self.assertEqual(written, path)
@@ -78,17 +86,18 @@ class StoreTests(unittest.TestCase):
 
     def test_export_and_import(self):
         path = self.tmp / "export.json"
+        key = "Pendola Pass::Snowblind::2026-12-16T05:00:00Z"
         state = {
             "region": "brazil",
-            "favorites": ["A::B"],
-            "notes": {"A::B": "n"},
+            "favorites": [key],
+            "notes": {key: "n"},
             "filters": {"window": "live"},
         }
         store.export_state(state, path)
         loaded = store.import_state(path)
         self.assertEqual(loaded["region"], "brazil")
-        self.assertEqual(loaded["favorites"], ["A::B"])
-        self.assertEqual(loaded["notes"], {"A::B": "n"})
+        self.assertEqual(loaded["favorites"], [key])
+        self.assertEqual(loaded["notes"], {key: "n"})
         self.assertEqual(loaded["filters"]["window"], "live")
         with self.assertRaises(store.StateError):
             store.import_state(self.tmp / "missing.json")

@@ -21,8 +21,10 @@ conditions you want to remember.
   explains *which* filter is hiding items (e.g. “No conditions selected”, or
   “1 occurrence matches your other filters but falls outside the ‘Next 6 h’
   time window” with a *Show all upcoming* button).
-- **Saved ★ tab** — your starred map+condition pairs with their next occurrence,
-  a note preview, and **Export / Import JSON** backup + *Clear all*.
+- **Saved ★ tab** — every saved day/time slot (map + condition + start time)
+  with its date range and live/upcoming/ended status (or “no longer in the
+  current API window”), its note, and **Export / Import JSON** backup +
+  *Clear all*.
 - **Filters** — free-text search (map or condition), time window (`Live now`,
   `Next 6 h`, `Next 12 h`, `Next 24 h`, `All upcoming`, `All (incl. ended)`),
   condition type (`All`/`Major`/`Minor`), multi-select **Maps**, multi-select
@@ -30,10 +32,11 @@ conditions you want to remember.
   checkboxes are visible in the sidebar at the default window size (two-column
   lists, single scroll area). Filters, favorites, notes and region persist
   between runs.
-- **Remember + notes** — click `☆ Save` to star a map+condition pair (it stays
-  starred across recurring slots and as the API window rolls forward); click
-  `Note…` / `Edit note…` to attach a note. Notes are shown as snippets on
-  matching cards and in full on the Saved tab.
+- **Remember + notes** — every card in the app (one map + condition + day/time
+  slot) has its own `☆ Save` and `Note…` buttons: stars and notes apply to
+  **that exact slot**, not to all occurrences of the map+condition pair.
+  Notes are shown as a snippet on the card and in full on the Saved tab; the
+  note dialog title shows the slot’s day and time range.
 - **Region selector** — auto-detected from your system timezone, switchable
   between `Europe`, `North America`, `Brazil`, `East Asia`, `Oceania`.
 - **Freshness** — background fetch (UI never blocks), auto-refresh every 60 s
@@ -141,8 +144,12 @@ A corrupt or missing file falls back to defaults without crashing; writes are
 atomic (temp file + rename). *Export JSON…* / *Import JSON…* on the Saved tab
 back up or restore favorites, notes, filters and region.
 
-Stars/notes are keyed by `"<Map>::<Condition>"`, so they apply to every
-occurrence of that pair and survive the rolling API window.
+Stars/notes are keyed per element by `"<Map>::<Condition>::<start UTC>"`
+(e.g. `Pendola Pass::Ceasefire::2026-12-16T13:00:00Z`), so each day/time slot
+keeps its own star and note. Saved slots that have left the rolling API
+window stay in the file and are shown in the Saved tab as “no longer in the
+current API window” until you remove them. Older pair-level keys from the
+first version (`"<Map>::<Condition>"`) are dropped on load.
 
 ## Project layout
 
@@ -174,7 +181,8 @@ python3 -m unittest discover -s tests -t . -v
   cache tests use a stub opener).
 - `test_ui.py` drives the real UI with a stub payload: it checks that every
   filter checkbox is visible and clickable at the default window size, performs
-  real clicks to select a map + condition, covers the empty-state explanations,
+  real clicks to select a map + condition, verifies stars/notes are per
+  day/time slot, covers the empty-state explanations,
   and verifies the X11 `WM_CLASS` / `_NET_WM_ICON` hints. It is skipped
   automatically when Tk cannot open a display; on a headless machine run it
   with `xvfb-run -a python3 -m unittest tests.test_ui`.
@@ -183,7 +191,9 @@ python3 -m unittest discover -s tests -t . -v
 
 - The visible future is limited by the API (~41 hourly slots per region per
   fetch); the app shows everything the feed contains.
-- No per-occurrence notes: notes attach to a map+condition pair.
+- Saved slots from earlier days remain listed in the Saved tab (marked “no
+  longer in the current API window”) until removed; they are not pruned
+  automatically.
 - Icons are not rendered (SVG); see above.
 - Refresh relies on the upstream API staying reachable and on its current JSON
   shape; unexpected payloads are reported in the footer instead of crashing.

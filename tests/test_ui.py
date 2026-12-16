@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 import tkinter as tk
 from tkinter import ttk
 
-from arc_conditions import ui
+from arc_conditions import core, ui
 
 UTC = timezone.utc
 
@@ -79,6 +79,7 @@ class UiTests(unittest.TestCase):
                 entry("minor", "Bird City", "Buried City", -minutes, 2 * minutes),
                 entry("major", "Snowblind", "Pendola Pass", hours, 2 * hours),
                 entry("major", "Ceasefire", "Pendola Pass", 9 * hours, 10 * hours),
+                entry("major", "Ceasefire", "Pendola Pass", 11 * hours, 12 * hours),
                 entry("major", "Night Raid", "Stella Montis", -2 * hours, -hours),
                 entry("major", "Night Raid", "Stella Montis", 9 * hours, 10 * hours),
             ]
@@ -222,7 +223,7 @@ class UiTests(unittest.TestCase):
         self.app._notebook.select(1)
         self.app.update()
         texts = self._texts(self.app._schedule_body)
-        self.assertIn("1 matching occurrence", texts)
+        self.assertIn("2 matching occurrences", texts)
         self.assertIn("Ceasefire", texts)
         joined = " ".join(texts)
         self.assertIn("Pendola Pass ·", joined)
@@ -256,8 +257,8 @@ class UiTests(unittest.TestCase):
         self.app._notebook.select(1)
         self.app.update()
         joined = " ".join(self._texts(self.app._schedule_body))
-        self.assertIn("1 occurrence matches your other filters", joined)
-        self.assertIn("falls outside the “Next 6 h” time window", joined)
+        self.assertIn("2 occurrences match your other filters", joined)
+        self.assertIn("fall outside the “Next 6 h” time window", joined)
 
         buttons = [
             button
@@ -269,8 +270,74 @@ class UiTests(unittest.TestCase):
         self.app.update()
         self.assertEqual(self.app._filters.window, "upcoming")
         texts = self._texts(self.app._schedule_body)
+        self.assertIn("2 matching occurrences", texts)
+        self.assertIn("Ceasefire", texts)
+
+    def test_notes_and_stars_are_per_occurrence(self):
+        ceasefires = sorted(
+            (occ for occ in self.app._occurrences if occ.condition_name == "Ceasefire"),
+            key=core.sort_key,
+        )
+        self.assertEqual(len(ceasefires), 2)
+        first, second = ceasefires
+        self.assertEqual(first.pair_key, second.pair_key)
+        self.assertNotEqual(first.key, second.key)
+
+        self.app.toggle_favorite(first.key)
+        self.app._save_note(first.key, "first slot only")
+        self.app.update()
+        self.assertEqual(self.app._favorites, {first.key})
+        self.assertEqual(self.app._notes, {first.key: "first slot only"})
+
+        # the note and star only appear on that one occurrence card
+        self.app._notebook.select(1)
+        self.app.update()
+        texts = self._texts(self.app._schedule_body)
+        self.assertEqual(sum(1 for t in texts if "first slot only" in t), 1)
+        starred_buttons = [
+            button
+            for button in self._buttons(self.app._schedule_body)
+            if button.cget("text") == "★ Saved"
+        ]
+        self.assertEqual(len(starred_buttons), 1)
+
+        # only-starred keeps just that slot
+        self.app._starred_only_var.set(True)
+        self.app._on_filter_widget_changed()
+        self.app.update()
+        texts = self._texts(self.app._schedule_body)
         self.assertIn("1 matching occurrence", texts)
         self.assertIn("Ceasefire", texts)
+        self.assertEqual(sum(1 for t in texts if "starts in" in t), 1)
+        self.app._reset_filters()
+        self.app.update()
+
+        # the Saved tab lists the exact day/time slot with its own note
+        self.app._notebook.select(2)
+        self.app.update()
+        saved = " ".join(self._texts(self.app._saved_body))
+        self.assertIn("SAVED SLOTS & NOTES", saved)
+        self.assertIn("first slot only", saved)
+        self.assertIn("Ceasefire", saved)
+        self.assertIn(core.format_time_range(first.start, first.end), saved)
+        self.assertNotIn(core.format_time_range(second.start, second.end), saved)
+        self.assertIn("1 saved slot · 1 with notes", self.app._saved_count_var.get())
+
+    def test_notes_and_stars_are_per_occurrence_dialog_targets_slot(self):
+        occurrence = next(
+            occ for occ in self.app._occurrences if occ.condition_name == "Ceasefire"
+        )
+        self.app._save_note(occurrence.key, "dialog slot note")
+        self.app.update()
+        self.app.open_note_dialog(occurrence.key)
+        self.app.update()
+        dialogs = [w for w in self.app.winfo_children() if isinstance(w, tk.Toplevel)]
+        self.assertEqual(len(dialogs), 1)
+        dialog = dialogs[0]
+        self.assertIn("Ceasefire", dialog.title() + " ".join(self._texts(dialog)))
+        self.assertIn(core.format_time_range(occurrence.start, occurrence.end), " ".join(self._texts(dialog)))
+        dialog._cancel()
+        self.app.update()
 
     def test_live_next_line_marks_items_outside_the_window(self):
         self.app._window_var.set("6h")

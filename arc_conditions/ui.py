@@ -123,9 +123,10 @@ class NoteDialog(tk.Toplevel):
         self.bind("<Escape>", lambda _event: self._cancel())
         self.bind("<Control-Return>", lambda _event: self._save())
         self.protocol("WM_DELETE_WINDOW", self._cancel)
-        self.after(10, self._activate)
+        self._activate_job: str | None = self.after(10, self._activate)
 
     def _activate(self) -> None:
+        self._activate_job = None
         try:
             self.grab_set()
         except tk.TclError:
@@ -147,6 +148,12 @@ class NoteDialog(tk.Toplevel):
         self._close()
 
     def _close(self) -> None:
+        if self._activate_job is not None:
+            try:
+                self.after_cancel(self._activate_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._activate_job = None
         try:
             self.grab_release()
         except tk.TclError:
@@ -193,7 +200,7 @@ class App(tk.Tk):
         self._save_error: str | None = None
         self._loading = False
         self._refresh_due = self.AUTO_REFRESH_SECONDS
-        self._status_snapshot: dict[tuple[str, datetime], str] = {}
+        self._status_snapshot: dict[str, str] = {}
 
         self._tick_updaters: dict[str, list[Callable[[], None]]] = {
             name: [] for name in TAB_NAMES
@@ -789,9 +796,9 @@ class App(tk.Tk):
         self._update_footer()
         self._schedule_tick()
 
-    def _snapshot_statuses(self, now: datetime | None = None) -> dict[tuple[str, datetime], str]:
+    def _snapshot_statuses(self, now: datetime | None = None) -> dict[str, str]:
         moment = now or self._now()
-        return {(occ.pair_key, occ.start): occ.status(moment) for occ in self._occurrences}
+        return {occ.key: occ.status(moment) for occ in self._occurrences}
 
     def _update_status(self) -> None:
         if self._loading:
@@ -838,12 +845,16 @@ class App(tk.Tk):
 
     # ------------------------------------------------------- stars and notes
 
-    def _kind_for_pair(self, key: str) -> str:
-        kind = self._pair_kinds.get(key)
+    def _kind_for_key(self, key: str) -> str:
+        try:
+            map_name, condition, _ = core.split_occurrence_key(key)
+        except ValueError:
+            map_name, condition = core.split_pair_key(key)
+        kind = self._pair_kinds.get(core.pair_key(map_name, condition))
         if kind:
             return kind
         for occ in self._occurrences:
-            if occ.pair_key == key:
+            if occ.map_name == map_name and occ.condition_name == condition:
                 return occ.kind
         return "minor"
 
@@ -907,11 +918,26 @@ class App(tk.Tk):
             del self._star_buttons[key]
 
     def open_note_dialog(self, key: str) -> None:
-        map_name, condition = core.split_pair_key(key)
-        kind = self._kind_for_pair(key)
+        occurrence = core.find_occurrence(self._occurrences, key)
+        try:
+            map_name, condition, start = core.split_occurrence_key(key)
+        except ValueError:
+            map_name, condition = core.split_pair_key(key)
+            start = None
+        kind = occurrence.kind if occurrence is not None else self._kind_for_key(key)
+        heading = f"{map_name} · {condition}"
+        if occurrence is not None:
+            local_start = core.to_local(occurrence.start)
+            heading += (
+                f" · {core.format_day_label(local_start.date())} "
+                f"{core.format_time_range(occurrence.start, occurrence.end)}"
+            )
+        elif start is not None:
+            local_start = core.to_local(start)
+            heading += f" · {core.format_day_label(local_start.date())} {local_start:%H:%M}"
         NoteDialog(
             self,
-            heading=f"{map_name} · {condition}",
+            heading=heading,
             badge_text=kind.upper(),
             badge_style_name=badge_style(kind),
             initial=self._notes.get(key, ""),
@@ -937,7 +963,7 @@ class App(tk.Tk):
         if count:
             suffix = "" if count == 1 else "s"
             self._saved_count_var.set(
-                f"{count} saved condition{suffix} · {with_notes} with notes"
+                f"{count} saved slot{suffix} · {with_notes} with notes"
             )
         else:
             self._saved_count_var.set("Nothing saved yet")
@@ -1185,8 +1211,8 @@ class App(tk.Tk):
             text=core.format_time_range(occ.start, occ.end),
             style="CardMuted.TLabel",
         ).pack(side="left", padx=(10, 0))
-        self._note_button(top, occ.pair_key).pack(side="right")
-        self._star_button(top, occ.pair_key).pack(side="right", padx=(0, 6))
+        self._note_button(top, occ.key).pack(side="right")
+        self._star_button(top, occ.key).pack(side="right", padx=(0, 6))
 
         bottom = ttk.Frame(card, style="Card.TFrame")
         bottom.pack(fill="x", pady=(6, 0))
@@ -1202,7 +1228,7 @@ class App(tk.Tk):
         ttk.Label(bottom, textvariable=countdown_var, style="CardMuted.TLabel").pack(
             side="left", padx=(10, 0)
         )
-        note = self._notes.get(occ.pair_key, "").strip()
+        note = self._notes.get(occ.key, "").strip()
         if note:
             ttk.Label(
                 bottom, text=f"✎ {self._snippet(note, 70)}", style="CardNote.TLabel"
@@ -1338,9 +1364,9 @@ class App(tk.Tk):
         ttk.Label(top, textvariable=countdown_var, style=muted_style).grid(
             row=0, column=2, sticky="e", padx=(10, 8)
         )
-        note_button = self._note_button(top, occ.pair_key)
+        note_button = self._note_button(top, occ.key)
         note_button.grid(row=0, column=3, sticky="e")
-        star_button = self._star_button(top, occ.pair_key)
+        star_button = self._star_button(top, occ.key)
         star_button.grid(row=0, column=4, sticky="e", padx=(6, 0))
 
         meta = ttk.Frame(card, style="Card.TFrame")
@@ -1351,7 +1377,7 @@ class App(tk.Tk):
             style=muted_style,
         ).pack(side="left")
 
-        note = self._notes.get(occ.pair_key, "").strip()
+        note = self._notes.get(occ.key, "").strip()
         if note:
             ttk.Label(
                 card, text=f"✎ {self._snippet(note, 110)}", style="CardNote.TLabel"
@@ -1372,40 +1398,62 @@ class App(tk.Tk):
         if not self._favorites:
             self._empty_message(
                 body,
-                "No saved conditions yet.\n\n"
-                "• Click “☆ Save” on any condition card to remember it.\n"
-                "• Click “Note…” to attach your own note.\n"
-                "• Saved items and notes appear here and are stored locally.",
+                "No saved slots yet.\n\n"
+                "• Click “☆ Save” on a card to remember that exact day/time slot.\n"
+                "• Click “Note…” to attach a note to it.\n"
+                "• Saved slots and notes appear here and are stored locally.",
             )
             return
         now = self._now()
         header = ttk.Frame(body, padding=(10, 8, 10, 0))
         header.pack(fill="x")
-        ttk.Label(header, text="SAVED CONDITIONS & NOTES", style="Heading.TLabel").pack(
+        ttk.Label(header, text="SAVED SLOTS & NOTES", style="Heading.TLabel").pack(
             side="left"
         )
-        for key in sorted(self._favorites, key=self._pair_sort_key):
+        for key in sorted(
+            self._favorites, key=lambda item: self._saved_sort_key(item, now)
+        ):
             self._build_saved_card(body, key, now)
 
-    @staticmethod
-    def _pair_sort_key(key: str) -> tuple:
-        map_name, condition = core.split_pair_key(key)
-        return (core.map_rank(map_name), map_name.casefold(), condition.casefold())
+    def _saved_sort_key(self, key: str, now: datetime) -> tuple[int, float, str]:
+        """Live/upcoming saved slots first (soonest first), then the rest."""
+        try:
+            _, _, start = core.split_occurrence_key(key)
+        except ValueError:
+            return (2, 0.0, key)
+        occurrence = core.find_occurrence(self._occurrences, key)
+        stamp = start.timestamp()
+        if occurrence is not None and occurrence.end > now:
+            return (0, stamp, key)
+        return (1, -stamp, key)
 
-    def _next_pair_text(self, occurrence: core.Occurrence | None, now: datetime) -> str:
+    def _saved_status_text(
+        self, key: str, occurrence: core.Occurrence | None, now: datetime
+    ) -> str:
+        try:
+            _, _, start = core.split_occurrence_key(key)
+        except ValueError:
+            return "Unrecognised saved entry"
         if occurrence is None:
-            return "No upcoming occurrence in the current API window"
+            local = core.to_local(start)
+            return (
+                f"{core.format_day_label(local.date())} {local:%H:%M} local"
+                " · no longer in the current API window"
+            )
         local_start = core.to_local(occurrence.start)
         return (
-            f"Next: {core.format_day_label(local_start.date())} "
-            f"{core.format_time_range(occurrence.start, occurrence.end)} "
-            f"· {core.countdown_text(occurrence, now)}"
+            f"{core.format_day_label(local_start.date())} "
+            f"{core.format_time_range(occurrence.start, occurrence.end)}"
+            f" · {core.countdown_text(occurrence, now)}"
         )
 
     def _build_saved_card(self, parent: tk.Misc, key: str, now: datetime) -> None:
-        map_name, condition = core.split_pair_key(key)
-        kind = self._kind_for_pair(key)
-        next_occ = core.next_for_pair(self._occurrences, key, now)
+        try:
+            map_name, condition, _ = core.split_occurrence_key(key)
+        except ValueError:
+            return
+        occurrence = core.find_occurrence(self._occurrences, key)
+        kind = occurrence.kind if occurrence is not None else self._kind_for_key(key)
         note = self._notes.get(key, "").strip()
 
         card = ttk.Frame(parent, style="Card.TFrame", padding=(12, 10))
@@ -1439,17 +1487,19 @@ class App(tk.Tk):
             takefocus=False,
         ).pack(side="left", padx=(6, 0))
 
-        next_var = tk.StringVar(value=self._next_pair_text(next_occ, now))
-        ttk.Label(card, textvariable=next_var, style="CardMuted.TLabel").grid(
+        status_var = tk.StringVar(value=self._saved_status_text(key, occurrence, now))
+        ttk.Label(card, textvariable=status_var, style="CardMuted.TLabel").grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(8, 0)
         )
 
-        def update_next(
-            var: tk.StringVar = next_var, occ: core.Occurrence | None = next_occ
+        def update_status(
+            var: tk.StringVar = status_var,
+            item: core.Occurrence | None = occurrence,
+            saved_key: str = key,
         ) -> None:
-            var.set(self._next_pair_text(occ, self._now()))
+            var.set(self._saved_status_text(saved_key, item, self._now()))
 
-        self._tick_updaters["saved"].append(update_next)
+        self._tick_updaters["saved"].append(update_status)
 
         note_label = ttk.Label(
             card,

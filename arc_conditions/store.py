@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
-from .core import REGIONS, Filters
+from .core import REGIONS, Filters, is_occurrence_key
 
 APP_DIR_NAME = "arcraiders-map-conditions"
 STATE_FILENAME = "state.json"
@@ -68,14 +68,19 @@ def sanitize_state(raw: Any) -> dict[str, Any]:
     if isinstance(favorites, (list, tuple)):
         cleaned: list[str] = []
         for item in favorites:
-            if isinstance(item, str) and item and item not in cleaned:
+            if isinstance(item, str) and is_occurrence_key(item) and item not in cleaned:
                 cleaned.append(item)
         state["favorites"] = cleaned
     notes = raw.get("notes")
     if isinstance(notes, Mapping):
         clean_notes: dict[str, str] = {}
         for key, text in notes.items():
-            if isinstance(key, str) and key and isinstance(text, str) and text.strip():
+            if (
+                isinstance(key, str)
+                and is_occurrence_key(key)
+                and isinstance(text, str)
+                and text.strip()
+            ):
                 clean_notes[key] = text
         state["notes"] = clean_notes
     state["filters"] = Filters.from_dict(raw.get("filters")).to_dict()

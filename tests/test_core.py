@@ -172,6 +172,29 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(occ(start=NOW - timedelta(hours=2)).status(NOW), "ended")
         self.assertEqual(occ(start=NOW - timedelta(hours=1)).status(NOW), "ended")
 
+    def test_occurrence_key_roundtrip(self):
+        item = occ()
+        self.assertEqual(item.key, "Pendola Pass::Snowblind::2026-12-16T03:00:00Z")
+        map_name, condition, start = core.split_occurrence_key(item.key)
+        self.assertEqual((map_name, condition), ("Pendola Pass", "Snowblind"))
+        self.assertEqual(start, NOW.replace(minute=0, second=0, microsecond=0))
+        self.assertEqual(start.tzinfo, UTC)
+        self.assertTrue(core.is_occurrence_key(item.key))
+        self.assertFalse(core.is_occurrence_key(item.pair_key))
+        self.assertFalse(core.is_occurrence_key("Pendola Pass::Snowblind::not-a-date"))
+        self.assertFalse(core.is_occurrence_key("::Missing::2026-12-16T03:00:00Z"))
+        self.assertFalse(core.is_occurrence_key(""))
+        self.assertFalse(core.is_occurrence_key(None))
+        for bad in ("Pendola Pass::Snowblind", "a::b::2026-12-16T03:00:00Z::extra"):
+            with self.assertRaises(ValueError):
+                core.split_occurrence_key(bad)
+        later = occ(start=NOW + timedelta(hours=1))
+        self.assertNotEqual(item.key, later.key)
+        self.assertEqual(
+            core.occurrence_key("Pendola Pass", "Snowblind", start),
+            item.key,
+        )
+
 
 class RegionGuessTests(unittest.TestCase):
     def test_region_for_tz(self):
@@ -309,19 +332,43 @@ class FiltersTests(unittest.TestCase):
         self.assertEqual(searched("zzz"), [])
 
     def test_starred_and_note_filters(self):
-        favorites = {self.snowblind.pair_key}
+        favorites = {self.snowblind.key}
         starred = self.filter(core.Filters(window="all", only_starred=True), favorites=favorites)
         self.assertEqual(self.names(starred), ["Snowblind"])
 
-        blank_notes = {self.ceasefire.pair_key: "   "}
+        blank_notes = {self.ceasefire.key: "   "}
         self.assertEqual(
             self.filter(core.Filters(window="all", has_note=True), notes=blank_notes), []
         )
-        real_notes = {self.ceasefire.pair_key: "farm this"}
+        real_notes = {self.ceasefire.key: "farm this"}
         self.assertEqual(
             self.names(self.filter(core.Filters(window="all", has_note=True), notes=real_notes)),
             ["Ceasefire"],
         )
+
+    def test_starred_and_note_filters_are_per_occurrence(self):
+        repeat = occ("Pendola Pass", "Snowblind", "major", NOW + timedelta(hours=1))
+        items = [self.snowblind, repeat]
+        self.assertEqual(self.snowblind.pair_key, repeat.pair_key)
+        self.assertNotEqual(self.snowblind.key, repeat.key)
+
+        starred = core.apply_filters(
+            items, core.Filters(window="all", only_starred=True), NOW,
+            favorites={repeat.key},
+        )
+        self.assertEqual(starred, [repeat])
+
+        noted = core.apply_filters(
+            items, core.Filters(window="all", has_note=True), NOW,
+            notes={self.snowblind.key: "only the first slot"},
+        )
+        self.assertEqual(noted, [self.snowblind])
+
+        legacy = core.apply_filters(
+            items, core.Filters(window="all", only_starred=True), NOW,
+            favorites={self.snowblind.pair_key},
+        )
+        self.assertEqual(legacy, [])
 
     def test_combined_filters(self):
         filtered = self.filter(
@@ -444,19 +491,21 @@ class GroupingAndFormattingTests(unittest.TestCase):
 
 
 class LookupHelperTests(unittest.TestCase):
-    def test_next_for_pair_and_next_starting_after(self):
+    def test_find_occurrence_and_next_starting_after(self):
         live = occ("Pendola Pass", "Snowblind", "major", NOW - timedelta(minutes=10))
         later = occ("Pendola Pass", "Snowblind", "major", NOW + timedelta(hours=3))
         other = occ("Buried City", "Bird City", "minor", NOW + timedelta(hours=1))
         ended = occ("Pendola Pass", "Snowblind", "major", NOW - timedelta(hours=4))
-        key = live.pair_key
-        self.assertEqual(core.next_for_pair([ended, later, live, other], key, NOW), live)
-        self.assertIsNone(core.next_for_pair([ended, other], key, NOW))
+        items = [ended, later, live, other]
+        self.assertEqual(core.find_occurrence(items, live.key), live)
+        self.assertEqual(core.find_occurrence(items, later.key), later)
+        self.assertEqual(core.find_occurrence(items, ended.key), ended)
+        self.assertIsNone(core.find_occurrence([ended, other], live.key))
+        self.assertIsNone(core.find_occurrence([], live.key))
         self.assertEqual(
             core.next_starting_after([live, later, other], "Pendola Pass", NOW), later
         )
         self.assertIsNone(core.next_starting_after([other], "Pendola Pass", NOW))
-        self.assertIsNone(core.next_for_pair([], key, NOW))
 
     def test_data_horizon(self):
         self.assertIsNone(core.data_horizon([]))

@@ -66,6 +66,11 @@ class Occurrence:
     def pair_key(self) -> str:
         return pair_key(self.map_name, self.condition_name)
 
+    @property
+    def key(self) -> str:
+        """Identity of this exact slot: map + condition + start time (UTC)."""
+        return occurrence_key(self.map_name, self.condition_name, self.start)
+
     def status(self, now: datetime) -> str:
         if self.start <= now < self.end:
             return "live"
@@ -81,6 +86,38 @@ def pair_key(map_name: str, condition_name: str) -> str:
 def split_pair_key(key: str) -> tuple[str, str]:
     map_name, _, condition_name = key.partition(PAIR_SEP)
     return map_name, condition_name
+
+
+OCCURRENCE_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def occurrence_key(map_name: str, condition_name: str, start: datetime) -> str:
+    """Stable key for one occurrence: ``<Map>::<Condition>::<start UTC>``."""
+    stamp = start.astimezone(timezone.utc).strftime(OCCURRENCE_TIME_FORMAT)
+    return f"{map_name}{PAIR_SEP}{condition_name}{PAIR_SEP}{stamp}"
+
+
+def split_occurrence_key(key: str) -> tuple[str, str, datetime]:
+    """Parse an occurrence key; raises ``ValueError`` when it is not one."""
+    parts = str(key).split(PAIR_SEP)
+    if len(parts) != 3:
+        raise ValueError(f"not an occurrence key: {key!r}")
+    map_name, condition_name, stamp = parts
+    if not map_name or not condition_name:
+        raise ValueError(f"not an occurrence key: {key!r}")
+    try:
+        start = datetime.strptime(stamp, OCCURRENCE_TIME_FORMAT)
+    except ValueError as exc:
+        raise ValueError(f"not an occurrence key: {key!r}") from exc
+    return map_name, condition_name, start.replace(tzinfo=timezone.utc)
+
+
+def is_occurrence_key(key: Any) -> bool:
+    try:
+        split_occurrence_key(key)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def parse_timestamp(value: str) -> datetime:
@@ -347,7 +384,11 @@ def apply_filters(
     favorites: Iterable[str] = (),
     notes: Mapping[str, str] | None = None,
 ) -> list[Occurrence]:
-    """Return the occurrences matching ``filters``, sorted chronologically."""
+    """Return the occurrences matching ``filters``, sorted chronologically.
+
+    ``favorites`` (occurrence keys) and ``notes`` (occurrence key -> text) are
+    per day/time slot, i.e. one entry per card the UI shows.
+    """
     fav = set(favorites or ())
     note_map = notes or {}
     query = filters.search.strip().casefold()
@@ -364,9 +405,9 @@ def apply_filters(
         if query:
             if query not in occ.map_name.casefold() and query not in occ.condition_name.casefold():
                 continue
-        if filters.only_starred and occ.pair_key not in fav:
+        if filters.only_starred and occ.key not in fav:
             continue
-        if filters.has_note and not str(note_map.get(occ.pair_key, "")).strip():
+        if filters.has_note and not str(note_map.get(occ.key, "")).strip():
             continue
         matched.append(occ)
     matched.sort(key=sort_key)
@@ -575,12 +616,14 @@ def progress_fraction(occurrence: Occurrence, now: datetime) -> float:
     return max(0.0, min(1.0, done / total))
 
 
-def next_for_pair(
-    occurrences: Iterable[Occurrence], key: str, now: datetime
+def find_occurrence(
+    occurrences: Iterable[Occurrence], key: str
 ) -> Occurrence | None:
-    """Earliest occurrence of a saved pair that is live or still upcoming."""
-    candidates = [occ for occ in occurrences if occ.pair_key == key and occ.end > now]
-    return min(candidates, key=lambda occ: occ.start, default=None)
+    """Return the occurrence whose :attr:`Occurrence.key` equals ``key``."""
+    for occ in occurrences:
+        if occ.key == key:
+            return occ
+    return None
 
 
 def next_starting_after(
