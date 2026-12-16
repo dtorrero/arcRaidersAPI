@@ -1,0 +1,131 @@
+"""JSON persistence for favorites, notes and preferences."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Mapping
+
+from .core import REGIONS, Filters
+
+APP_DIR_NAME = "arcraiders-map-conditions"
+STATE_FILENAME = "state.json"
+STATE_VERSION = 1
+
+
+class StateError(RuntimeError):
+    """Raised when saved data cannot be read or imported."""
+
+
+def default_state() -> dict[str, Any]:
+    return {
+        "version": STATE_VERSION,
+        "region": None,
+        "favorites": [],
+        "notes": {},
+        "filters": Filters().to_dict(),
+    }
+
+
+def config_dir(
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    home: str | None = None,
+) -> Path:
+    """Platform-appropriate config folder for the app."""
+    environment = os.environ if env is None else env
+    sys_platform = sys.platform if platform is None else platform
+    home_path = Path(home) if home else Path.home()
+    if sys_platform.startswith("win"):
+        base = Path(environment.get("APPDATA") or home_path / "AppData" / "Roaming")
+    elif sys_platform == "darwin":
+        base = home_path / "Library" / "Application Support"
+    else:
+        base = Path(environment.get("XDG_CONFIG_HOME") or home_path / ".config")
+    return base / APP_DIR_NAME
+
+
+def state_path(
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    home: str | None = None,
+) -> Path:
+    return config_dir(env=env, platform=platform, home=home) / STATE_FILENAME
+
+
+def sanitize_state(raw: Any) -> dict[str, Any]:
+    """Return a valid state dict, keeping whatever usable parts ``raw`` has."""
+    state = default_state()
+    if not isinstance(raw, Mapping):
+        return state
+    region = raw.get("region")
+    if isinstance(region, str) and region in REGIONS:
+        state["region"] = region
+    favorites = raw.get("favorites")
+    if isinstance(favorites, (list, tuple)):
+        cleaned: list[str] = []
+        for item in favorites:
+            if isinstance(item, str) and item and item not in cleaned:
+                cleaned.append(item)
+        state["favorites"] = cleaned
+    notes = raw.get("notes")
+    if isinstance(notes, Mapping):
+        clean_notes: dict[str, str] = {}
+        for key, text in notes.items():
+            if isinstance(key, str) and key and isinstance(text, str) and text.strip():
+                clean_notes[key] = text
+        state["notes"] = clean_notes
+    state["filters"] = Filters.from_dict(raw.get("filters")).to_dict()
+    return state
+
+
+def load_state(path: Path | str | None = None) -> dict[str, Any]:
+    """Load state from disk, falling back to defaults on any problem."""
+    target = Path(path) if path is not None else state_path()
+    try:
+        with open(target, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return default_state()
+    return sanitize_state(raw)
+
+
+def save_state(state: Mapping[str, Any], path: Path | str | None = None) -> Path:
+    """Atomically write state to disk and return the path written."""
+    target = Path(path) if path is not None else state_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(state, indent=2, ensure_ascii=False) + "\n"
+    handle_fd, temp_name = tempfile.mkstemp(
+        prefix=target.name + ".", suffix=".tmp", dir=str(target.parent)
+    )
+    try:
+        with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(temp_name, target)
+    except BaseException:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def export_state(state: Mapping[str, Any], path: Path | str) -> Path:
+    """Write a sanitized copy of the state for backup purposes."""
+    return save_state(sanitize_state(state), path)
+
+
+def import_state(path: Path | str) -> dict[str, Any]:
+    """Read a previously exported state file."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise StateError(f"Could not read {path}: {exc}") from exc
+    if not isinstance(raw, Mapping):
+        raise StateError(f"{path} does not contain a saved-state object")
+    return sanitize_state(raw)

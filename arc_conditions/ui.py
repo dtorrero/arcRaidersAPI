@@ -1,0 +1,1413 @@
+"""Tkinter desktop UI for the Arc Raiders map-conditions viewer."""
+
+from __future__ import annotations
+
+import dataclasses
+import queue
+import threading
+import tkinter as tk
+import tkinter.font as tkfont
+from collections import defaultdict
+from datetime import datetime, timezone
+from tkinter import filedialog, messagebox, ttk
+from typing import Any, Callable
+
+from . import api, core, store
+
+COLORS = {
+    "bg": "#14171d",
+    "card": "#202534",
+    "card_alt": "#191d29",
+    "border": "#2f3648",
+    "text": "#e8ebf2",
+    "muted": "#98a1b3",
+    "dim": "#5f6779",
+    "accent": "#f6b03b",
+    "major": "#d9534f",
+    "minor": "#4d96d9",
+    "live": "#3ecf8e",
+    "ended": "#565e70",
+    "danger": "#ef6a6a",
+}
+
+TAB_NAMES = ("live", "schedule", "saved")
+
+
+def badge_style(kind: str) -> str:
+    return "BadgeMajor.TLabel" if kind == "major" else "BadgeMinor.TLabel"
+
+
+class ScrollFrame(ttk.Frame):
+    """Vertically scrollable container; add children to ``self.body``."""
+
+    def __init__(self, parent: tk.Misc, *, bg: str, **kwargs: Any) -> None:
+        super().__init__(parent, **kwargs)
+        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.scrollbar.grid(row=0, column=1, sticky="ns")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        self.body = ttk.Frame(self.canvas, style="Bg.TFrame")
+        self._window = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+        self.body.bind("<Configure>", self._on_body_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+
+    def _on_body_configure(self, _event: Any = None) -> None:
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _on_canvas_configure(self, event: Any) -> None:
+        self.canvas.itemconfigure(self._window, width=event.width)
+
+    def scroll_by(self, steps: int) -> None:
+        self.canvas.yview_scroll(steps, "units")
+
+
+class NoteDialog(tk.Toplevel):
+    """Modal note editor for one map + condition pair."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        heading: str,
+        badge_text: str,
+        badge_style_name: str,
+        initial: str,
+        on_save: Callable[[str], None],
+        on_delete: Callable[[], None],
+    ) -> None:
+        super().__init__(parent)
+        self._on_save = on_save
+        self._on_delete = on_delete
+        self.title("Note")
+        self.configure(bg=COLORS["bg"])
+        self.transient(parent)
+        self.minsize(440, 260)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+        self._font = tkfont.nametofont("TkDefaultFont").copy()
+        self._font.configure(size=10)
+
+        top = ttk.Frame(self, padding=(14, 12, 14, 4))
+        top.grid(row=0, column=0, sticky="ew")
+        ttk.Label(top, text=badge_text, style=badge_style_name).pack(side="left")
+        ttk.Label(top, text=heading, style="Section.TLabel").pack(side="left", padx=(8, 0))
+
+        self._text = tk.Text(
+            self,
+            height=8,
+            wrap="word",
+            bg=COLORS["card"],
+            fg=COLORS["text"],
+            insertbackground=COLORS["text"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            highlightcolor=COLORS["accent"],
+            padx=8,
+            pady=8,
+            font=self._font,
+        )
+        self._text.grid(row=1, column=0, sticky="nsew", padx=14, pady=6)
+        self._text.insert("1.0", initial)
+
+        bottom = ttk.Frame(self, padding=(14, 4, 14, 12))
+        bottom.grid(row=2, column=0, sticky="ew")
+        ttk.Button(bottom, text="Save", style="Accent.TButton", command=self._save).pack(side="right")
+        ttk.Button(bottom, text="Cancel", command=self._cancel).pack(side="right", padx=(0, 6))
+        ttk.Button(bottom, text="Delete note", command=self._delete).pack(side="left")
+
+        self.bind("<Escape>", lambda _event: self._cancel())
+        self.bind("<Control-Return>", lambda _event: self._save())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.after(10, self._activate)
+
+    def _activate(self) -> None:
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self._text.focus_set()
+
+    def _save(self) -> None:
+        text = self._text.get("1.0", "end-1c")
+        callback = self._on_save
+        self._close()
+        callback(text)
+
+    def _delete(self) -> None:
+        callback = self._on_delete
+        self._close()
+        callback()
+
+    def _cancel(self) -> None:
+        self._close()
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
+class App(tk.Tk):
+    """Main application window."""
+
+    AUTO_REFRESH_SECONDS = 60
+
+    def __init__(
+        self,
+        *,
+        fetcher: Callable[..., dict[str, Any]] | None = None,
+        autostart: bool = True,
+    ) -> None:
+        super().__init__()
+        self.title("Arc Raiders · Map Conditions")
+        self.geometry("1240x800")
+        self.minsize(1000, 620)
+        self.configure(bg=COLORS["bg"])
+        self.rowconfigure(1, weight=1)
+        self.columnconfigure(1, weight=1)
+
+        self._fetcher = fetcher or api.fetch_conditions
+        self._state = store.load_state()
+        self._favorites: set[str] = set(self._state["favorites"])
+        self._notes: dict[str, str] = dict(self._state["notes"])
+        self._filters = core.Filters.from_dict(self._state["filters"])
+        stored_region = self._state.get("region")
+        self._region = stored_region if stored_region in core.REGIONS else core.guess_region()
+
+        self._payload: dict[str, Any] | None = None
+        self._occurrences: list[core.Occurrence] = []
+        self._pair_kinds: dict[str, str] = {}
+        self._last_updated: datetime | None = None
+        self._last_error: str | None = None
+        self._save_error: str | None = None
+        self._loading = False
+        self._refresh_due = self.AUTO_REFRESH_SECONDS
+        self._status_snapshot: dict[tuple[str, datetime], str] = {}
+
+        self._tick_updaters: dict[str, list[Callable[[], None]]] = {
+            name: [] for name in TAB_NAMES
+        }
+        self._star_buttons: dict[str, list[ttk.Button]] = {}
+        self._dirty = {name: True for name in TAB_NAMES}
+        self._current_tab = "live"
+        self._search_job: str | None = None
+
+        self._fetch_queue: queue.Queue[tuple[dict[str, Any] | None, str | None]] = queue.Queue()
+        self._map_names: list[str] = []
+        self._cond_names: list[str] = []
+        self._map_vars: dict[str, tk.BooleanVar] = {}
+        self._cond_vars: dict[str, tk.BooleanVar] = {}
+        self._choices_built = False
+
+        self._configure_styles()
+        self._build_header()
+        self._build_sidebar()
+        self._build_notebook()
+        self._build_footer()
+        self._install_mousewheel()
+        self._bind_keys()
+        self._region_var.set(core.REGION_LABELS.get(self._region, self._region))
+        self._sync_filter_widgets()
+        self._update_status()
+        self._update_footer()
+        self._render_active()
+
+        if autostart:
+            self.after(50, self._startup)
+
+
+    # ------------------------------------------------------------------ setup
+
+    def _configure_styles(self) -> None:
+        style = ttk.Style(self)
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+        family = tkfont.nametofont("TkDefaultFont").actual("family")
+        self._font_base = tkfont.Font(family=family, size=10)
+        self._font_small = tkfont.Font(family=family, size=9)
+        self._font_bold = tkfont.Font(family=family, size=10, weight="bold")
+        self._font_section = tkfont.Font(family=family, size=11, weight="bold")
+        self._font_title = tkfont.Font(family=family, size=15, weight="bold")
+        self._font_day = tkfont.Font(family=family, size=13, weight="bold")
+
+        style.configure(
+            ".",
+            background=COLORS["bg"],
+            foreground=COLORS["text"],
+            fieldbackground=COLORS["card"],
+            bordercolor=COLORS["border"],
+            darkcolor=COLORS["bg"],
+            lightcolor=COLORS["bg"],
+            troughcolor=COLORS["bg"],
+            focuscolor=COLORS["accent"],
+            font=self._font_base,
+        )
+        style.configure("TFrame", background=COLORS["bg"])
+        style.configure("Bg.TFrame", background=COLORS["bg"])
+        style.configure("Card.TFrame", background=COLORS["card"])
+
+        style.configure("TLabel", background=COLORS["bg"], foreground=COLORS["text"])
+        style.configure("Muted.TLabel", background=COLORS["bg"], foreground=COLORS["muted"], font=self._font_small)
+        style.configure("Footer.TLabel", background=COLORS["bg"], foreground=COLORS["muted"], font=self._font_small)
+        style.configure("Error.TLabel", background=COLORS["bg"], foreground=COLORS["danger"], font=self._font_small)
+        style.configure("Heading.TLabel", background=COLORS["bg"], foreground=COLORS["muted"], font=self._font_small)
+        style.configure("Title.TLabel", background=COLORS["bg"], foreground=COLORS["text"], font=self._font_title)
+        style.configure("Section.TLabel", background=COLORS["bg"], foreground=COLORS["text"], font=self._font_section)
+        style.configure("Empty.TLabel", background=COLORS["bg"], foreground=COLORS["muted"], font=self._font_base)
+        style.configure("Day.TLabel", background=COLORS["bg"], foreground=COLORS["accent"], font=self._font_day)
+        style.configure("Slot.TLabel", background=COLORS["bg"], foreground=COLORS["text"], font=self._font_bold)
+        style.configure("MapName.TLabel", background=COLORS["bg"], foreground=COLORS["text"], font=self._font_section)
+        style.configure("Card.TLabel", background=COLORS["card"], foreground=COLORS["text"])
+        style.configure("CardTitle.TLabel", background=COLORS["card"], foreground=COLORS["text"], font=self._font_bold)
+        style.configure("CardTitleDim.TLabel", background=COLORS["card"], foreground=COLORS["dim"], font=self._font_bold)
+        style.configure("CardMuted.TLabel", background=COLORS["card"], foreground=COLORS["muted"], font=self._font_small)
+        style.configure("CardMutedDim.TLabel", background=COLORS["card"], foreground=COLORS["dim"], font=self._font_small)
+        style.configure("CardNote.TLabel", background=COLORS["card"], foreground=COLORS["accent"], font=self._font_small)
+
+        style.configure("BadgeMajor.TLabel", background=COLORS["major"], foreground="#ffffff", font=self._font_small, padding=(6, 1))
+        style.configure("BadgeMinor.TLabel", background=COLORS["minor"], foreground="#ffffff", font=self._font_small, padding=(6, 1))
+        style.configure("BadgeLive.TLabel", background=COLORS["live"], foreground="#0f1a14", font=self._font_small, padding=(6, 1))
+        style.configure("BadgeSoon.TLabel", background=COLORS["card_alt"], foreground=COLORS["muted"], font=self._font_small, padding=(6, 1))
+        style.configure("BadgeEnded.TLabel", background=COLORS["ended"], foreground="#ffffff", font=self._font_small, padding=(6, 1))
+
+        style.configure("TButton", background=COLORS["card"], foreground=COLORS["text"], bordercolor=COLORS["border"], lightcolor=COLORS["card"], darkcolor=COLORS["card"], padding=(10, 4), relief="flat", font=self._font_base)
+        style.map("TButton", background=[("active", COLORS["border"]), ("disabled", COLORS["card_alt"])], foreground=[("disabled", COLORS["dim"])])
+        style.configure("Accent.TButton", background=COLORS["accent"], foreground="#1c1400", bordercolor=COLORS["accent"], lightcolor=COLORS["accent"], darkcolor=COLORS["accent"], font=self._font_bold)
+        style.map("Accent.TButton", background=[("active", "#ffc65a")])
+        style.configure("Card.TButton", background=COLORS["card"], foreground=COLORS["muted"], bordercolor=COLORS["border"], lightcolor=COLORS["card"], darkcolor=COLORS["card"], padding=(8, 2), font=self._font_small)
+        style.map("Card.TButton", background=[("active", COLORS["border"])], foreground=[("active", COLORS["text"])])
+        style.configure("CardStar.TButton", background=COLORS["card"], foreground=COLORS["muted"], bordercolor=COLORS["border"], lightcolor=COLORS["card"], darkcolor=COLORS["card"], padding=(8, 2), font=self._font_small)
+        style.map("CardStar.TButton", background=[("active", COLORS["border"])], foreground=[("active", COLORS["text"])])
+        style.configure("CardStarOn.TButton", background=COLORS["card"], foreground=COLORS["accent"], bordercolor=COLORS["border"], lightcolor=COLORS["card"], darkcolor=COLORS["card"], padding=(8, 2), font=self._font_small)
+        style.map("CardStarOn.TButton", background=[("active", COLORS["border"])])
+
+        style.configure("TCheckbutton", background=COLORS["bg"], foreground=COLORS["text"], focuscolor=COLORS["bg"], indicatorcolor=COLORS["card"])
+        style.map("TCheckbutton", background=[("active", COLORS["bg"])], indicatorcolor=[("selected", COLORS["accent"])], foreground=[("disabled", COLORS["dim"])])
+        style.configure("TRadiobutton", background=COLORS["bg"], foreground=COLORS["text"], focuscolor=COLORS["bg"], indicatorcolor=COLORS["card"])
+        style.map("TRadiobutton", background=[("active", COLORS["bg"])], indicatorcolor=[("selected", COLORS["accent"])])
+        style.configure("TLabelframe", background=COLORS["bg"], bordercolor=COLORS["border"], relief="solid")
+        style.configure("TLabelframe.Label", background=COLORS["bg"], foreground=COLORS["muted"], font=self._font_small)
+
+        style.configure("TNotebook", background=COLORS["bg"], bordercolor=COLORS["border"], tabmargins=(2, 6, 2, 0))
+        style.configure("TNotebook.Tab", background=COLORS["card_alt"], foreground=COLORS["muted"], padding=(16, 6), font=self._font_bold)
+        style.map("TNotebook.Tab", background=[("selected", COLORS["card"])], foreground=[("selected", COLORS["text"])])
+
+        style.configure("TEntry", fieldbackground=COLORS["card"], foreground=COLORS["text"], insertcolor=COLORS["text"], bordercolor=COLORS["border"], lightcolor=COLORS["card"], darkcolor=COLORS["card"], padding=4)
+        style.configure("TCombobox", fieldbackground=COLORS["card"], background=COLORS["card"], foreground=COLORS["text"], arrowcolor=COLORS["text"], bordercolor=COLORS["border"], lightcolor=COLORS["card"], darkcolor=COLORS["card"], padding=4)
+        style.map("TCombobox", fieldbackground=[("readonly", COLORS["card"])], foreground=[("readonly", COLORS["text"])], selectbackground=[("readonly", COLORS["card"])], selectforeground=[("readonly", COLORS["text"])])
+        self.option_add("*TCombobox*Listbox*Background", COLORS["card"])
+        self.option_add("*TCombobox*Listbox*Foreground", COLORS["text"])
+        self.option_add("*TCombobox*Listbox*selectBackground", COLORS["border"])
+        self.option_add("*TCombobox*Listbox*selectForeground", COLORS["text"])
+
+        style.configure("Live.Horizontal.TProgressbar", troughcolor=COLORS["card_alt"], background=COLORS["live"], bordercolor=COLORS["card"], lightcolor=COLORS["live"], darkcolor=COLORS["live"], thickness=8)
+        style.configure("TScrollbar", background=COLORS["card"], troughcolor=COLORS["bg"], bordercolor=COLORS["bg"], arrowcolor=COLORS["muted"], lightcolor=COLORS["card"], darkcolor=COLORS["card"], gripcount=0)
+        style.map("TScrollbar", background=[("active", COLORS["border"])])
+
+    def _build_header(self) -> None:
+        header = ttk.Frame(self, padding=(16, 12, 16, 6))
+        header.grid(row=0, column=0, columnspan=2, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        title_row = ttk.Frame(header)
+        title_row.grid(row=0, column=0, sticky="ew")
+        title_row.columnconfigure(0, weight=1)
+        ttk.Label(title_row, text="Arc Raiders · Map Conditions", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+
+        controls = ttk.Frame(title_row)
+        controls.grid(row=0, column=1, sticky="e")
+        ttk.Label(controls, text="Region", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        self._region_var = tk.StringVar()
+        self._region_box = ttk.Combobox(
+            controls,
+            textvariable=self._region_var,
+            values=[core.REGION_LABELS[name] for name in core.REGIONS],
+            state="readonly",
+            width=15,
+        )
+        self._region_box.pack(side="left")
+        self._region_box.bind("<<ComboboxSelected>>", self._on_region_selected)
+        ttk.Button(controls, text="⟳  Refresh", command=lambda: self.refresh(force=True)).pack(side="left", padx=(10, 0))
+
+        self._status_var = tk.StringVar(value="Loading…")
+        ttk.Label(header, textvariable=self._status_var, style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(4, 0))
+
+    def _build_footer(self) -> None:
+        footer = ttk.Frame(self, padding=(14, 4, 14, 8))
+        footer.grid(row=2, column=0, columnspan=2, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        self._horizon_var = tk.StringVar()
+        self._error_var = tk.StringVar()
+        ttk.Label(footer, textvariable=self._horizon_var, style="Footer.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(footer, textvariable=self._error_var, style="Error.TLabel").grid(row=0, column=1, sticky="e")
+
+    def _build_sidebar(self) -> None:
+        wrapper = ttk.Frame(self, padding=(12, 0, 6, 10))
+        wrapper.grid(row=1, column=0, sticky="nsew")
+        wrapper.rowconfigure(0, weight=1)
+        wrapper.columnconfigure(0, minsize=284, weight=1)
+        self._sidebar_scroll = ScrollFrame(wrapper, bg=COLORS["bg"])
+        self._sidebar_scroll.grid(row=0, column=0, sticky="nsew")
+        self._sidebar_scroll.canvas.configure(width=266)
+        body = self._sidebar_scroll.body
+        pad = 10
+
+        ttk.Label(body, text="SEARCH", style="Heading.TLabel").pack(anchor="w", padx=pad, pady=(6, 3))
+        search_row = ttk.Frame(body)
+        search_row.pack(fill="x", padx=pad)
+        self._search_var = tk.StringVar(value=self._filters.search)
+        self._search_entry = ttk.Entry(search_row, textvariable=self._search_var)
+        self._search_entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(search_row, text="✕", width=3, command=self._clear_search).pack(side="left", padx=(4, 0))
+        self._search_var.trace_add("write", self._on_search_typed)
+
+        ttk.Label(body, text="TIME WINDOW", style="Heading.TLabel").pack(anchor="w", padx=pad, pady=(14, 2))
+        self._window_var = tk.StringVar(value=self._filters.window)
+        for key, label in core.WINDOW_LABELS.items():
+            ttk.Radiobutton(
+                body, text=label, value=key, variable=self._window_var,
+                command=self._on_filter_widget_changed,
+            ).pack(anchor="w", padx=pad)
+
+        ttk.Label(body, text="CONDITION TYPE", style="Heading.TLabel").pack(anchor="w", padx=pad, pady=(14, 2))
+        self._kind_var = tk.StringVar(value=self._filters.kind)
+        for key, label in core.KIND_LABELS.items():
+            ttk.Radiobutton(
+                body, text=label, value=key, variable=self._kind_var,
+                command=self._on_filter_widget_changed,
+            ).pack(anchor="w", padx=pad)
+
+        maps_head = ttk.Frame(body)
+        maps_head.pack(fill="x", padx=pad, pady=(14, 2))
+        ttk.Label(maps_head, text="MAPS", style="Heading.TLabel").pack(side="left")
+        self._all_maps_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            maps_head, text="All", variable=self._all_maps_var,
+            command=lambda: self._on_all_toggled("maps"),
+        ).pack(side="right")
+        self._maps_frame = ttk.Frame(body)
+        self._maps_frame.pack(fill="x", padx=pad)
+
+        cond_head = ttk.Frame(body)
+        cond_head.pack(fill="x", padx=pad, pady=(14, 2))
+        ttk.Label(cond_head, text="CONDITIONS", style="Heading.TLabel").pack(side="left")
+        self._all_conds_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            cond_head, text="All", variable=self._all_conds_var,
+            command=lambda: self._on_all_toggled("conditions"),
+        ).pack(side="right")
+        self._conds_scroll = ScrollFrame(body, bg=COLORS["bg"])
+        self._conds_scroll.pack(fill="x", padx=pad)
+        self._conds_scroll.canvas.configure(height=212)
+        self._conds_frame = self._conds_scroll.body
+
+        ttk.Label(body, text="REMEMBERED", style="Heading.TLabel").pack(anchor="w", padx=pad, pady=(14, 2))
+        self._starred_only_var = tk.BooleanVar(value=self._filters.only_starred)
+        ttk.Checkbutton(
+            body, text="Only starred ★", variable=self._starred_only_var,
+            command=self._on_filter_widget_changed,
+        ).pack(anchor="w", padx=pad)
+        self._has_note_var = tk.BooleanVar(value=self._filters.has_note)
+        ttk.Checkbutton(
+            body, text="Has note ✎", variable=self._has_note_var,
+            command=self._on_filter_widget_changed,
+        ).pack(anchor="w", padx=pad)
+
+        ttk.Button(body, text="Reset filters", command=self._reset_filters).pack(
+            fill="x", padx=pad, pady=(16, 12)
+        )
+
+    def _build_notebook(self) -> None:
+        container = ttk.Frame(self, padding=(4, 0, 12, 10))
+        container.grid(row=1, column=1, sticky="nsew")
+        container.rowconfigure(0, weight=1)
+        container.columnconfigure(0, weight=1)
+        self._notebook = ttk.Notebook(container)
+        self._notebook.grid(row=0, column=0, sticky="nsew")
+
+        self._live_scroll = ScrollFrame(self._notebook, bg=COLORS["bg"])
+        self._notebook.add(self._live_scroll, text="Live now")
+        self._schedule_scroll = ScrollFrame(self._notebook, bg=COLORS["bg"])
+        self._notebook.add(self._schedule_scroll, text="Schedule")
+
+        saved_page = ttk.Frame(self._notebook)
+        saved_page.rowconfigure(0, weight=1)
+        saved_page.columnconfigure(0, weight=1)
+        self._saved_scroll = ScrollFrame(saved_page, bg=COLORS["bg"])
+        self._saved_scroll.grid(row=0, column=0, sticky="nsew")
+        bar = ttk.Frame(saved_page, padding=(10, 8, 4, 2))
+        bar.grid(row=1, column=0, sticky="ew")
+        self._saved_count_var = tk.StringVar()
+        ttk.Label(bar, textvariable=self._saved_count_var, style="Muted.TLabel").pack(side="left")
+        ttk.Button(bar, text="Clear all", command=self._clear_saved).pack(side="right")
+        ttk.Button(bar, text="Import JSON…", command=self._import_saved).pack(side="right", padx=(0, 6))
+        ttk.Button(bar, text="Export JSON…", command=self._export_saved).pack(side="right", padx=(0, 6))
+        self._notebook.add(saved_page, text="Saved ★")
+
+        self._live_body = self._live_scroll.body
+        self._schedule_body = self._schedule_scroll.body
+        self._saved_body = self._saved_scroll.body
+        self._notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
+    def _install_mousewheel(self) -> None:
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind_all(sequence, self._handle_mousewheel, add="+")
+
+    def _handle_mousewheel(self, event: tk.Event) -> str | None:
+        widget = self.winfo_containing(event.x_root, event.y_root)
+        while widget is not None:
+            if isinstance(widget, tk.Canvas) and isinstance(widget.master, ScrollFrame):
+                steps = 3
+                if getattr(event, "num", None) == 4:
+                    direction = -1
+                elif getattr(event, "num", None) == 5:
+                    direction = 1
+                else:
+                    delta = getattr(event, "delta", 0)
+                    if delta == 0:
+                        return None
+                    direction = -1 if delta > 0 else 1
+                    if abs(delta) >= 120:
+                        steps = max(1, int(abs(delta) / 120)) * 3
+                widget.master.scroll_by(direction * steps)
+                return "break"
+            widget = getattr(widget, "master", None)
+        return None
+
+    def _bind_keys(self) -> None:
+        self.bind("<F5>", lambda _event: self.refresh(force=True))
+        for sequence in ("<Control-f>", "<Control-F>"):
+            self.bind(sequence, self._focus_search)
+
+    def _focus_search(self, _event: tk.Event | None = None) -> str:
+        self._search_entry.focus_set()
+        self._search_entry.select_range(0, "end")
+        return "break"
+
+    # ------------------------------------------------------------- data flow
+
+    def _now(self) -> datetime:
+        return datetime.now(timezone.utc)
+
+    def _startup(self) -> None:
+        self._poll_fetch_queue()
+        self._schedule_tick()
+        self.refresh(force=False)
+
+    def refresh(self, *, force: bool = False) -> None:
+        if self._loading:
+            return
+        self._loading = True
+        self._update_status()
+        worker = threading.Thread(target=self._fetch_worker, args=(force,), daemon=True)
+        worker.start()
+
+    def _fetch_worker(self, force: bool) -> None:
+        payload: dict[str, Any] | None = None
+        error: str | None = None
+        try:
+            payload = self._fetcher(force=force)
+        except Exception as exc:  # noqa: BLE001 - surfaced in the UI footer
+            error = str(exc) or exc.__class__.__name__
+        self._fetch_queue.put((payload, error))
+
+    def _poll_fetch_queue(self) -> None:
+        try:
+            while True:
+                payload, error = self._fetch_queue.get_nowait()
+                self._on_fetch_done(payload, error)
+        except queue.Empty:
+            pass
+        self.after(150, self._poll_fetch_queue)
+
+    def _on_fetch_done(self, payload: dict[str, Any] | None, error: str | None) -> None:
+        self._loading = False
+        self._refresh_due = self.AUTO_REFRESH_SECONDS
+        if payload is not None:
+            self._payload = payload
+            self._last_updated = self._now()
+            self._last_error = None
+            self._rebuild_occurrences()
+            self._mark_dirty()
+            self._render_active()
+        else:
+            self._last_error = error or "Unknown error"
+            if self._payload is None:
+                self._render_active()
+        self._update_status()
+        self._update_footer()
+
+    def _rebuild_occurrences(self) -> None:
+        if self._payload is None:
+            self._occurrences = []
+        else:
+            try:
+                self._occurrences = core.normalize(self._payload, self._region)
+            except ValueError as exc:
+                self._occurrences = []
+                self._last_error = f"Unexpected API data: {exc}"
+        self._pair_kinds = {}
+        for occ in self._occurrences:
+            self._pair_kinds.setdefault(occ.pair_key, occ.kind)
+        self._populate_filter_choices()
+        self._status_snapshot = self._snapshot_statuses()
+
+    # ---------------------------------------------------------------- filters
+
+    def _populate_filter_choices(self) -> None:
+        maps = core.available_maps(self._occurrences)
+        conds = core.available_conditions(self._occurrences)
+        if maps != self._map_names or not self._choices_built:
+            self._map_names = maps
+            self._map_vars = self._build_checks(self._maps_frame, maps, "maps")
+        if conds != self._cond_names or not self._choices_built:
+            self._cond_names = conds
+            self._cond_vars = self._build_checks(self._conds_frame, conds, "conditions")
+        self._choices_built = True
+        self._sync_filter_widgets()
+
+    def _build_checks(
+        self, parent: ttk.Frame, names: list[str], which: str
+    ) -> dict[str, tk.BooleanVar]:
+        for child in parent.winfo_children():
+            child.destroy()
+        variables: dict[str, tk.BooleanVar] = {}
+        for name in names:
+            var = tk.BooleanVar(value=True)
+            ttk.Checkbutton(
+                parent, text=name, variable=var,
+                command=lambda: self._on_choice_toggled(which),
+            ).pack(anchor="w")
+            variables[name] = var
+        return variables
+
+    def _choice_names(self, which: str) -> list[str]:
+        return self._map_names if which == "maps" else self._cond_names
+
+    def _choice_vars(self, which: str) -> dict[str, tk.BooleanVar]:
+        return self._map_vars if which == "maps" else self._cond_vars
+
+    def _choice_all_var(self, which: str) -> tk.BooleanVar:
+        return self._all_maps_var if which == "maps" else self._all_conds_var
+
+    def _on_all_toggled(self, which: str) -> None:
+        value = self._choice_all_var(which).get()
+        for var in self._choice_vars(which).values():
+            var.set(value)
+        self._on_choice_toggled(which)
+
+    def _on_choice_toggled(self, which: str) -> None:
+        names = self._choice_names(which)
+        variables = self._choice_vars(which)
+        selected = tuple(name for name in names if variables[name].get())
+        all_selected = bool(names) and len(selected) == len(names)
+        self._choice_all_var(which).set(all_selected)
+        self._set_filters(**{which: None if all_selected else selected})
+
+    def _sync_filter_widgets(self) -> None:
+        self._window_var.set(self._filters.window)
+        self._kind_var.set(self._filters.kind)
+        if self._search_var.get() != self._filters.search:
+            self._search_var.set(self._filters.search)
+        self._starred_only_var.set(self._filters.only_starred)
+        self._has_note_var.set(self._filters.has_note)
+        pairs = (("maps", self._filters.maps), ("conditions", self._filters.conditions))
+        for which, selection in pairs:
+            names = self._choice_names(which)
+            variables = self._choice_vars(which)
+            for name in names:
+                variables[name].set(selection is None or name in selection)
+            all_selected = selection is None or (
+                bool(names) and all(name in selection for name in names)
+            )
+            self._choice_all_var(which).set(all_selected)
+
+    def _on_filter_widget_changed(self, *_args: Any) -> None:
+        self._set_filters(
+            window=self._window_var.get(),
+            kind=self._kind_var.get(),
+            only_starred=self._starred_only_var.get(),
+            has_note=self._has_note_var.get(),
+        )
+
+    def _on_search_typed(self, *_args: Any) -> None:
+        if self._search_job is not None:
+            try:
+                self.after_cancel(self._search_job)
+            except ValueError:
+                pass
+        self._search_job = self.after(200, self._apply_search)
+
+    def _apply_search(self) -> None:
+        self._search_job = None
+        query = self._search_var.get().strip()
+        if query != self._filters.search:
+            self._set_filters(search=query)
+
+    def _clear_search(self) -> None:
+        self._search_var.set("")
+        self._apply_search()
+
+    def _reset_filters(self) -> None:
+        self._filters = core.Filters()
+        self._state["filters"] = self._filters.to_dict()
+        self._save_state()
+        self._sync_filter_widgets()
+        self._mark_dirty()
+        self._render_active()
+
+    def _set_filters(self, **changes: Any) -> None:
+        updated = dataclasses.replace(self._filters, **changes)
+        if updated == self._filters:
+            return
+        self._filters = updated
+        self._state["filters"] = updated.to_dict()
+        self._save_state()
+        self._mark_dirty()
+        self._render_active()
+
+    def _save_state(self) -> None:
+        try:
+            store.save_state(self._state)
+            self._save_error = None
+        except OSError as exc:
+            self._save_error = f"Could not save state: {exc}"
+        self._update_footer()
+
+    def _on_region_selected(self, _event: Any = None) -> None:
+        lookup = {label: key for key, label in core.REGION_LABELS.items()}
+        region = lookup.get(self._region_var.get())
+        if region is None or region == self._region:
+            return
+        self._region = region
+        self._state["region"] = region
+        self._save_state()
+        self._rebuild_occurrences()
+        self._mark_dirty()
+        self._render_active()
+        self._update_footer()
+
+    # ------------------------------------------------------------ view state
+
+    def _current_tab_name(self) -> str:
+        try:
+            index = self._notebook.index(self._notebook.select())
+        except tk.TclError:
+            return self._current_tab
+        if 0 <= index < len(TAB_NAMES):
+            return TAB_NAMES[index]
+        return self._current_tab
+
+    def _on_tab_changed(self, _event: Any = None) -> None:
+        self._current_tab = self._current_tab_name()
+        self._render_active()
+
+    def _mark_dirty(self, *names: str) -> None:
+        for name in (names or TAB_NAMES):
+            self._dirty[name] = True
+
+    def _render_active(self) -> None:
+        self._render_tab(self._current_tab)
+
+    def _render_tab(self, name: str) -> None:
+        if name == "live":
+            self._render_live()
+        elif name == "schedule":
+            self._render_schedule()
+        else:
+            self._render_saved()
+        self._dirty[name] = False
+
+    @staticmethod
+    def _clear_children(widget: tk.Misc) -> None:
+        for child in widget.winfo_children():
+            child.destroy()
+
+    # ------------------------------------------------------------------ ticker
+
+    def _schedule_tick(self) -> None:
+        self.after(1000, self._tick)
+
+    def _tick(self) -> None:
+        if self._refresh_due > 0:
+            self._refresh_due -= 1
+        if self._refresh_due <= 0 and not self._loading:
+            self.refresh(force=True)
+        now = self._now()
+        for name in TAB_NAMES:
+            for update in list(self._tick_updaters[name]):
+                try:
+                    update()
+                except tk.TclError:
+                    pass
+        if self._snapshot_statuses(now) != self._status_snapshot:
+            self._status_snapshot = self._snapshot_statuses(now)
+            self._mark_dirty()
+            self._render_active()
+        self._update_status()
+        self._update_footer()
+        self._schedule_tick()
+
+    def _snapshot_statuses(self, now: datetime | None = None) -> dict[tuple[str, datetime], str]:
+        moment = now or self._now()
+        return {(occ.pair_key, occ.start): occ.status(moment) for occ in self._occurrences}
+
+    def _update_status(self) -> None:
+        if self._loading:
+            self._status_var.set("Loading map conditions…")
+            return
+        if self._last_updated is None:
+            self._status_var.set(
+                "Could not load conditions" if self._last_error else "Waiting for data…"
+            )
+            return
+        updated = core.to_local(self._last_updated).strftime("%H:%M:%S")
+        entries = len(self._payload.get("conditions", [])) if isinstance(self._payload, dict) else 0
+        parts = [
+            f"Updated {updated}",
+            f"{entries} entries in feed",
+            f"auto-refresh in {max(self._refresh_due, 0)}s",
+        ]
+        if self._last_error:
+            parts.append("retrying — showing last good data")
+        self._status_var.set(" · ".join(parts))
+
+    def _update_footer(self) -> None:
+        region_label = core.REGION_LABELS.get(self._region, self._region)
+        if self._occurrences:
+            horizon = core.data_horizon(self._occurrences)
+            now = self._now()
+            if horizon is not None and horizon > now:
+                local = core.to_local(horizon)
+                self._horizon_var.set(
+                    f"{region_label}: {len(self._occurrences)} occurrences · schedule ends "
+                    f"{core.format_day_label(local.date())} {local:%H:%M} local "
+                    f"(+{core.format_countdown(horizon - now)} from now)"
+                )
+            else:
+                self._horizon_var.set(
+                    "The API window has ended — press ⟳ Refresh to fetch the next one."
+                )
+        elif self._payload is not None:
+            self._horizon_var.set(f"No occurrences for {region_label} in the current API window.")
+        else:
+            self._horizon_var.set("")
+        problems = [text for text in (self._last_error, self._save_error) if text]
+        self._error_var.set("⚠ " + " · ".join(problems) if problems else "")
+
+    # ------------------------------------------------------- stars and notes
+
+    def _kind_for_pair(self, key: str) -> str:
+        kind = self._pair_kinds.get(key)
+        if kind:
+            return kind
+        for occ in self._occurrences:
+            if occ.pair_key == key:
+                return occ.kind
+        return "minor"
+
+    def _star_button(self, parent: tk.Misc, key: str) -> ttk.Button:
+        saved = key in self._favorites
+        button = ttk.Button(
+            parent,
+            text="★ Saved" if saved else "☆ Save",
+            style="CardStarOn.TButton" if saved else "CardStar.TButton",
+            command=lambda: self.toggle_favorite(key),
+            takefocus=False,
+        )
+        bucket = self._star_buttons.setdefault(key, [])
+        bucket[:] = [existing for existing in bucket if _widget_alive(existing)]
+        bucket.append(button)
+        return button
+
+    def _note_button(self, parent: tk.Misc, key: str) -> ttk.Button:
+        has_note = bool(self._notes.get(key, "").strip())
+        return ttk.Button(
+            parent,
+            text="Edit note…" if has_note else "Note…",
+            style="Card.TButton",
+            command=lambda: self.open_note_dialog(key),
+            takefocus=False,
+        )
+
+    def toggle_favorite(self, key: str) -> None:
+        if key in self._favorites:
+            self._favorites.discard(key)
+        else:
+            self._favorites.add(key)
+        self._state["favorites"] = sorted(self._favorites)
+        self._save_state()
+        self._refresh_star_buttons()
+        self._dirty["saved"] = True
+        self._update_saved_count()
+        if self._filters.only_starred:
+            self._mark_dirty("live", "schedule")
+            self._render_active()
+        elif self._current_tab == "saved":
+            self._render_active()
+
+    def _refresh_star_buttons(self) -> None:
+        stale: list[str] = []
+        for key, buttons in self._star_buttons.items():
+            alive = [button for button in buttons if _widget_alive(button)]
+            if not alive:
+                stale.append(key)
+                continue
+            saved = key in self._favorites
+            text = "★ Saved" if saved else "☆ Save"
+            style = "CardStarOn.TButton" if saved else "CardStar.TButton"
+            for button in alive:
+                try:
+                    button.configure(text=text, style=style)
+                except tk.TclError:
+                    pass
+            self._star_buttons[key] = alive
+        for key in stale:
+            del self._star_buttons[key]
+
+    def open_note_dialog(self, key: str) -> None:
+        map_name, condition = core.split_pair_key(key)
+        kind = self._kind_for_pair(key)
+        NoteDialog(
+            self,
+            heading=f"{map_name} · {condition}",
+            badge_text=kind.upper(),
+            badge_style_name=badge_style(kind),
+            initial=self._notes.get(key, ""),
+            on_save=lambda text: self._save_note(key, text),
+            on_delete=lambda: self._save_note(key, ""),
+        )
+
+    def _save_note(self, key: str, text: str) -> None:
+        cleaned = text.strip()
+        if cleaned:
+            self._notes[key] = cleaned
+        else:
+            self._notes.pop(key, None)
+        self._state["notes"] = dict(self._notes)
+        self._save_state()
+        self._mark_dirty()
+        self._render_active()
+        self._update_saved_count()
+
+    def _update_saved_count(self) -> None:
+        count = len(self._favorites)
+        with_notes = sum(1 for key in self._favorites if self._notes.get(key, "").strip())
+        if count:
+            suffix = "" if count == 1 else "s"
+            self._saved_count_var.set(
+                f"{count} saved condition{suffix} · {with_notes} with notes"
+            )
+        else:
+            self._saved_count_var.set("Nothing saved yet")
+
+    # --------------------------------------------------------- saved actions
+
+    def _export_saved(self) -> None:
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Export saved conditions",
+            defaultextension=".json",
+            initialfile="arcraiders-saved-conditions.json",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            store.export_state(self._state, path)
+        except OSError as exc:
+            messagebox.showerror("Export failed", str(exc), parent=self)
+            return
+        messagebox.showinfo(
+            "Export complete", f"Saved favorites and notes to:\n{path}", parent=self
+        )
+
+    def _import_saved(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="Import saved conditions",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            imported = store.import_state(path)
+        except store.StateError as exc:
+            messagebox.showerror("Import failed", str(exc), parent=self)
+            return
+        self._favorites = set(imported["favorites"])
+        self._notes = dict(imported["notes"])
+        self._filters = core.Filters.from_dict(imported["filters"])
+        self._state["favorites"] = list(imported["favorites"])
+        self._state["notes"] = dict(imported["notes"])
+        self._state["filters"] = dict(imported["filters"])
+        if imported["region"]:
+            self._region = imported["region"]
+            self._state["region"] = self._region
+            self._region_var.set(core.REGION_LABELS[self._region])
+            self._rebuild_occurrences()
+        self._save_state()
+        self._sync_filter_widgets()
+        self._refresh_star_buttons()
+        self._mark_dirty()
+        self._render_active()
+        self._update_saved_count()
+        messagebox.showinfo(
+            "Import complete",
+            f"Imported {len(self._favorites)} saved condition(s) and "
+            f"{len(self._notes)} note(s).",
+            parent=self,
+        )
+
+    def _clear_saved(self) -> None:
+        if not self._favorites and not self._notes:
+            return
+        confirmed = messagebox.askyesno(
+            "Clear saved data",
+            "Remove all saved conditions and notes? This cannot be undone.",
+            parent=self,
+        )
+        if not confirmed:
+            return
+        self._favorites.clear()
+        self._notes.clear()
+        self._state["favorites"] = []
+        self._state["notes"] = {}
+        self._save_state()
+        self._refresh_star_buttons()
+        self._mark_dirty()
+        self._render_active()
+        self._update_saved_count()
+
+    # -------------------------------------------------------------- renderers
+
+    @staticmethod
+    def _snippet(text: str, limit: int = 90) -> str:
+        flat = " ".join(text.split())
+        return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
+
+    def _empty_message(self, body: tk.Misc, text: str) -> None:
+        ttk.Label(body, text=text, style="Empty.TLabel", justify="left").pack(
+            anchor="w", padx=16, pady=20
+        )
+
+    def _loading_message(self) -> str:
+        if self._last_error:
+            return (
+                "Could not load map conditions:\n"
+                + self._last_error
+                + "\n\nPress ⟳ Refresh (or F5) to try again."
+            )
+        return "Loading map conditions…"
+
+    def _next_line_text(self, occurrence: core.Occurrence, now: datetime) -> str:
+        local_start = core.to_local(occurrence.start)
+        day = ""
+        if local_start.date() != core.to_local(now).date():
+            day = core.format_day_label(local_start.date()) + " "
+        return (
+            f"Next: {occurrence.condition_name} · {day}"
+            f"{core.format_time_range(occurrence.start, occurrence.end)}"
+            f" · {core.countdown_text(occurrence, now)}"
+        )
+
+    def _render_live(self) -> None:
+        body = self._live_body
+        self._clear_children(body)
+        self._tick_updaters["live"] = []
+        if self._payload is None:
+            self._empty_message(body, self._loading_message())
+            return
+        if not self._occurrences:
+            region_label = core.REGION_LABELS.get(self._region, self._region)
+            self._empty_message(
+                body, f"No conditions for {region_label} in the current API window."
+            )
+            return
+        now = self._now()
+        base_filters = dataclasses.replace(self._filters, window="all")
+        matching = core.apply_filters(
+            self._occurrences, base_filters, now, self._favorites, self._notes
+        )
+        feed_maps = core.available_maps(self._occurrences)
+        if self._filters.maps is None:
+            shown_maps = list(feed_maps)
+        else:
+            selected = set(self._filters.maps)
+            shown_maps = [name for name in feed_maps if name in selected]
+        if not shown_maps:
+            self._empty_message(body, "No maps selected — tick a map in the sidebar filters.")
+            return
+
+        by_map: dict[str, list[core.Occurrence]] = defaultdict(list)
+        for occ in matching:
+            by_map[occ.map_name].append(occ)
+
+        header = ttk.Frame(body, padding=(10, 8, 10, 2))
+        header.pack(fill="x")
+        ttk.Label(header, text="LIVE NOW & NEXT UP", style="Heading.TLabel").pack(side="left")
+        ttk.Label(
+            header,
+            text="one row per map · the time-window filter does not hide live items here",
+            style="Muted.TLabel",
+        ).pack(side="left", padx=(10, 0))
+
+        for index, map_name in enumerate(shown_maps):
+            self._build_live_row(body, map_name, by_map.get(map_name, []), now)
+            if index < len(shown_maps) - 1:
+                tk.Frame(body, bg=COLORS["border"], height=1).pack(
+                    fill="x", padx=10, pady=(8, 0)
+                )
+
+    def _build_live_row(
+        self, body: tk.Misc, map_name: str, items: list[core.Occurrence], now: datetime
+    ) -> None:
+        live = [occ for occ in items if occ.status(now) == "live"]
+        upcoming = sorted(
+            (occ for occ in items if occ.status(now) == "upcoming"), key=core.sort_key
+        )
+        next_occ = upcoming[0] if upcoming else None
+
+        row = ttk.Frame(body, padding=(10, 8, 10, 8))
+        row.pack(fill="x", padx=8, pady=(8, 0))
+        row.columnconfigure(1, weight=1)
+        ttk.Label(
+            row, text=map_name, style="MapName.TLabel", width=18, anchor="w"
+        ).grid(row=0, column=0, sticky="nw", padx=(0, 10))
+        content = ttk.Frame(row)
+        content.grid(row=0, column=1, sticky="ew")
+
+        if live:
+            for occ in live:
+                self._build_live_card(content, occ, now)
+        else:
+            ttk.Label(
+                content, text="Nothing active right now", style="Muted.TLabel"
+            ).pack(anchor="w", pady=(2, 0))
+
+        if next_occ is not None:
+            next_var = tk.StringVar(value=self._next_line_text(next_occ, now))
+            ttk.Label(content, textvariable=next_var, style="Muted.TLabel").pack(
+                anchor="w", pady=(6, 0)
+            )
+
+            def update_next(
+                var: tk.StringVar = next_var, occ: core.Occurrence = next_occ
+            ) -> None:
+                var.set(self._next_line_text(occ, self._now()))
+
+            self._tick_updaters["live"].append(update_next)
+        else:
+            ttk.Label(
+                content,
+                text="No further matching conditions in the API window",
+                style="Muted.TLabel",
+            ).pack(anchor="w", pady=(6, 0))
+
+    def _build_live_card(
+        self, parent: tk.Misc, occ: core.Occurrence, now: datetime
+    ) -> None:
+        card = ttk.Frame(parent, style="Card.TFrame", padding=(10, 8))
+        card.pack(fill="x", pady=3)
+
+        top = ttk.Frame(card, style="Card.TFrame")
+        top.pack(fill="x")
+        ttk.Label(top, text=occ.kind.upper(), style=badge_style(occ.kind)).pack(side="left")
+        ttk.Label(top, text=occ.condition_name, style="CardTitle.TLabel").pack(
+            side="left", padx=(8, 0)
+        )
+        ttk.Label(
+            top,
+            text=core.format_time_range(occ.start, occ.end),
+            style="CardMuted.TLabel",
+        ).pack(side="left", padx=(10, 0))
+        self._note_button(top, occ.pair_key).pack(side="right")
+        self._star_button(top, occ.pair_key).pack(side="right", padx=(0, 6))
+
+        bottom = ttk.Frame(card, style="Card.TFrame")
+        bottom.pack(fill="x", pady=(6, 0))
+        progress = ttk.Progressbar(
+            bottom,
+            style="Live.Horizontal.TProgressbar",
+            maximum=1000,
+            value=int(core.progress_fraction(occ, now) * 1000),
+            length=200,
+        )
+        progress.pack(side="left")
+        countdown_var = tk.StringVar(value=core.countdown_text(occ, now))
+        ttk.Label(bottom, textvariable=countdown_var, style="CardMuted.TLabel").pack(
+            side="left", padx=(10, 0)
+        )
+        note = self._notes.get(occ.pair_key, "").strip()
+        if note:
+            ttk.Label(
+                bottom, text=f"✎ {self._snippet(note, 70)}", style="CardNote.TLabel"
+            ).pack(side="left", padx=(12, 0))
+
+        def update_countdown(
+            var: tk.StringVar = countdown_var, item: core.Occurrence = occ
+        ) -> None:
+            var.set(core.countdown_text(item, self._now()))
+
+        def update_progress(
+            bar: ttk.Progressbar = progress, item: core.Occurrence = occ
+        ) -> None:
+            bar.configure(value=int(core.progress_fraction(item, self._now()) * 1000))
+
+        self._tick_updaters["live"].append(update_countdown)
+        self._tick_updaters["live"].append(update_progress)
+
+    def _render_schedule(self) -> None:
+        body = self._schedule_body
+        self._clear_children(body)
+        self._tick_updaters["schedule"] = []
+        if self._payload is None:
+            self._empty_message(body, self._loading_message())
+            return
+        now = self._now()
+        filtered = core.apply_filters(
+            self._occurrences, self._filters, now, self._favorites, self._notes
+        )
+        if not filtered:
+            self._empty_message(
+                body,
+                "Nothing matches the current filters.\n"
+                "Try a wider time window (All upcoming shows the full API window) "
+                "or press “Reset filters”.",
+            )
+            return
+
+        slots = core.group_slots(filtered)
+        header = ttk.Frame(body, padding=(10, 8, 10, 0))
+        header.pack(fill="x")
+        ttk.Label(
+            header, text=f"{len(filtered)} matching occurrences", style="Heading.TLabel"
+        ).pack(side="left")
+
+        for day, day_slots in core.group_days(slots):
+            day_frame = ttk.Frame(body, padding=(10, 14, 10, 2))
+            day_frame.pack(fill="x")
+            ttk.Label(
+                day_frame, text=core.format_day_label(day), style="Day.TLabel"
+            ).pack(side="left")
+            for slot in day_slots:
+                self._render_slot(body, slot, now)
+
+    def _render_slot(self, parent: tk.Misc, slot: core.Slot, now: datetime) -> None:
+        status = slot.status(now)
+        head = ttk.Frame(parent, padding=(12, 10, 10, 2))
+        head.pack(fill="x")
+        ttk.Label(
+            head, text=core.format_time_range(slot.start, slot.end), style="Slot.TLabel"
+        ).pack(side="left")
+        if status == "live":
+            ttk.Label(head, text="LIVE", style="BadgeLive.TLabel").pack(side="left", padx=(8, 0))
+        elif status == "ended":
+            ttk.Label(head, text="ENDED", style="BadgeEnded.TLabel").pack(side="left", padx=(8, 0))
+        countdown_var = tk.StringVar(value=core.slot_countdown_text(slot, now))
+        ttk.Label(head, textvariable=countdown_var, style="Muted.TLabel").pack(
+            side="left", padx=(8, 0)
+        )
+
+        def update_slot(var: tk.StringVar = countdown_var, item: core.Slot = slot) -> None:
+            var.set(core.slot_countdown_text(item, self._now()))
+
+        self._tick_updaters["schedule"].append(update_slot)
+
+        for occ in slot.items:
+            self._build_schedule_card(parent, occ, now)
+
+    def _build_schedule_card(
+        self, parent: tk.Misc, occ: core.Occurrence, now: datetime
+    ) -> None:
+        status = occ.status(now)
+        title_style = "CardTitle.TLabel" if status != "ended" else "CardTitleDim.TLabel"
+        muted_style = "CardMuted.TLabel" if status != "ended" else "CardMutedDim.TLabel"
+
+        card = ttk.Frame(parent, style="Card.TFrame", padding=(12, 8))
+        card.pack(fill="x", padx=10, pady=3)
+        card.columnconfigure(0, weight=1)
+
+        top = ttk.Frame(card, style="Card.TFrame")
+        top.grid(row=0, column=0, sticky="ew")
+        top.columnconfigure(2, weight=1)
+        ttk.Label(top, text=occ.kind.upper(), style=badge_style(occ.kind)).grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(top, text=occ.condition_name, style=title_style).grid(
+            row=0, column=1, sticky="w", padx=(8, 0)
+        )
+        countdown_var = tk.StringVar(value=core.countdown_text(occ, now))
+        ttk.Label(top, textvariable=countdown_var, style=muted_style).grid(
+            row=0, column=2, sticky="e", padx=(10, 8)
+        )
+        note_button = self._note_button(top, occ.pair_key)
+        note_button.grid(row=0, column=3, sticky="e")
+        star_button = self._star_button(top, occ.pair_key)
+        star_button.grid(row=0, column=4, sticky="e", padx=(6, 0))
+
+        meta = ttk.Frame(card, style="Card.TFrame")
+        meta.grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(
+            meta,
+            text=f"{occ.map_name} · {core.format_time_range(occ.start, occ.end)}",
+            style=muted_style,
+        ).pack(side="left")
+
+        note = self._notes.get(occ.pair_key, "").strip()
+        if note:
+            ttk.Label(
+                card, text=f"✎ {self._snippet(note, 110)}", style="CardNote.TLabel"
+            ).grid(row=2, column=0, sticky="w", pady=(4, 0))
+
+        def update_countdown(
+            var: tk.StringVar = countdown_var, item: core.Occurrence = occ
+        ) -> None:
+            var.set(core.countdown_text(item, self._now()))
+
+        self._tick_updaters["schedule"].append(update_countdown)
+
+    def _render_saved(self) -> None:
+        body = self._saved_body
+        self._clear_children(body)
+        self._tick_updaters["saved"] = []
+        self._update_saved_count()
+        if not self._favorites:
+            self._empty_message(
+                body,
+                "No saved conditions yet.\n\n"
+                "• Click “☆ Save” on any condition card to remember it.\n"
+                "• Click “Note…” to attach your own note.\n"
+                "• Saved items and notes appear here and are stored locally.",
+            )
+            return
+        now = self._now()
+        header = ttk.Frame(body, padding=(10, 8, 10, 0))
+        header.pack(fill="x")
+        ttk.Label(header, text="SAVED CONDITIONS & NOTES", style="Heading.TLabel").pack(
+            side="left"
+        )
+        for key in sorted(self._favorites, key=self._pair_sort_key):
+            self._build_saved_card(body, key, now)
+
+    @staticmethod
+    def _pair_sort_key(key: str) -> tuple:
+        map_name, condition = core.split_pair_key(key)
+        return (core.map_rank(map_name), map_name.casefold(), condition.casefold())
+
+    def _next_pair_text(self, occurrence: core.Occurrence | None, now: datetime) -> str:
+        if occurrence is None:
+            return "No upcoming occurrence in the current API window"
+        local_start = core.to_local(occurrence.start)
+        return (
+            f"Next: {core.format_day_label(local_start.date())} "
+            f"{core.format_time_range(occurrence.start, occurrence.end)} "
+            f"· {core.countdown_text(occurrence, now)}"
+        )
+
+    def _build_saved_card(self, parent: tk.Misc, key: str, now: datetime) -> None:
+        map_name, condition = core.split_pair_key(key)
+        kind = self._kind_for_pair(key)
+        next_occ = core.next_for_pair(self._occurrences, key, now)
+        note = self._notes.get(key, "").strip()
+
+        card = ttk.Frame(parent, style="Card.TFrame", padding=(12, 10))
+        card.pack(fill="x", padx=10, pady=4)
+        card.columnconfigure(1, weight=1)
+
+        ttk.Label(card, text=kind.upper(), style=badge_style(kind)).grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(card, text=condition, style="CardTitle.TLabel").grid(
+            row=0, column=1, sticky="w", padx=(8, 0)
+        )
+        ttk.Label(card, text=map_name, style="CardMuted.TLabel").grid(
+            row=1, column=1, sticky="w", padx=(8, 0)
+        )
+
+        actions = ttk.Frame(card, style="Card.TFrame")
+        actions.grid(row=0, column=2, rowspan=2, sticky="ne")
+        ttk.Button(
+            actions,
+            text="Edit note…",
+            style="Card.TButton",
+            command=lambda k=key: self.open_note_dialog(k),
+            takefocus=False,
+        ).pack(side="left")
+        ttk.Button(
+            actions,
+            text="Remove ★",
+            style="Card.TButton",
+            command=lambda k=key: self.toggle_favorite(k),
+            takefocus=False,
+        ).pack(side="left", padx=(6, 0))
+
+        next_var = tk.StringVar(value=self._next_pair_text(next_occ, now))
+        ttk.Label(card, textvariable=next_var, style="CardMuted.TLabel").grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(8, 0)
+        )
+
+        def update_next(
+            var: tk.StringVar = next_var, occ: core.Occurrence | None = next_occ
+        ) -> None:
+            var.set(self._next_pair_text(occ, self._now()))
+
+        self._tick_updaters["saved"].append(update_next)
+
+        note_label = ttk.Label(
+            card,
+            text=("✎ " + note) if note else "No note yet — click “Edit note…” to add one.",
+            style="CardNote.TLabel" if note else "CardMuted.TLabel",
+            justify="left",
+            wraplength=620,
+        )
+        note_label.grid(row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self._bind_wraplength(card, note_label)
+
+    @staticmethod
+    def _bind_wraplength(container: tk.Misc, label: ttk.Label, margin: int = 56) -> None:
+        def on_configure(
+            event: tk.Event, lbl: ttk.Label = label, gap: int = margin
+        ) -> None:
+            try:
+                current = int(float(lbl.cget("wraplength") or 0))
+            except (ValueError, tk.TclError):
+                current = 0
+            width = max(event.width - gap, 180)
+            if abs(current - width) > 12:
+                try:
+                    lbl.configure(wraplength=width)
+                except tk.TclError:
+                    pass
+
+        container.bind("<Configure>", on_configure, add="+")
+
+
+def _widget_alive(widget: tk.Misc) -> bool:
+    try:
+        return bool(widget.winfo_exists())
+    except tk.TclError:
+        return False
+
+
+def main() -> None:
+    app = App()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+

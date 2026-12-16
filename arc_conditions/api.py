@@ -1,0 +1,100 @@
+"""HTTP access to the Arc Raiders map-conditions endpoint."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Callable
+
+API_URL = "https://arcraiders.com/external-api/map-conditions"
+CACHE_TTL = 60.0
+DEFAULT_TIMEOUT = 15.0
+USER_AGENT = "arcraiders-conditions-viewer/1.0"
+
+# An opener takes (url, timeout) and returns the raw response body as bytes.
+Opener = Callable[[str, float], bytes]
+
+
+class ApiError(RuntimeError):
+    """Raised when the endpoint cannot be reached or returns invalid data."""
+
+
+_lock = threading.Lock()
+_cache: tuple[float, dict[str, Any]] | None = None
+
+
+def clear_cache() -> None:
+    """Drop the in-memory response cache."""
+    global _cache
+    with _lock:
+        _cache = None
+
+
+def _http_get(url: str, timeout: float) -> bytes:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        raise ApiError(f"API returned HTTP {exc.code}: {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise ApiError(f"Network error: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise ApiError("Request timed out") from exc
+    except OSError as exc:
+        raise ApiError(f"Network error: {exc}") from exc
+
+
+def _parse_payload(raw: bytes | str) -> dict[str, Any]:
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ApiError("API response was not valid UTF-8") from exc
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise ApiError(f"API returned invalid JSON: {exc}") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("conditions"), list):
+        raise ApiError("Unexpected API response shape (missing 'conditions' list)")
+    return payload
+
+
+def fetch_conditions(
+    *,
+    force: bool = False,
+    timeout: float = DEFAULT_TIMEOUT,
+    opener: Opener | None = None,
+    ttl: float | None = None,
+) -> dict[str, Any]:
+    """Return the parsed map-conditions payload, cached for ``ttl`` seconds.
+
+    The upstream endpoint serves ``cache-control: max-age=60`` so the default
+    TTL matches that.  Pass ``force=True`` (or ``ttl=0``) to bypass the cache.
+    """
+    global _cache
+    effective_ttl = CACHE_TTL if ttl is None else ttl
+    with _lock:
+        cached = _cache
+    if not force and cached is not None and (time.monotonic() - cached[0]) < effective_ttl:
+        return cached[1]
+
+    fetch = opener or _http_get
+    try:
+        raw = fetch(API_URL, timeout)
+    except ApiError:
+        raise
+    except TimeoutError as exc:
+        raise ApiError("Request timed out") from exc
+    except OSError as exc:
+        raise ApiError(f"Network error: {exc}") from exc
+
+    payload = _parse_payload(raw)
+    with _lock:
+        _cache = (time.monotonic(), payload)
+    return payload

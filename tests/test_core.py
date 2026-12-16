@@ -1,0 +1,483 @@
+"""Unit tests for arc_conditions.core (stdlib unittest only)."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta, timezone
+
+from arc_conditions import core
+
+UTC = timezone.utc
+NOW = datetime(2026, 12, 16, 3, 30, tzinfo=UTC)
+
+
+def make_payload() -> dict:
+    return {
+        "conditions": [
+            {
+                "type": "minor",
+                "conditionName": "Bird City",
+                "mapDisplayName": "Buried City",
+                "regions": {
+                    "europe": {
+                        "start": "2026-12-16T04:00:00.000Z",
+                        "end": "2026-12-16T05:00:00.000Z",
+                    },
+                    "brazil": {
+                        "start": "2026-12-16T02:00:00.000Z",
+                        "end": "2026-12-16T03:00:00.000Z",
+                    },
+                },
+                "iconUrl": "https://arcraiders.com/icons/map-conditions/bird-city.svg",
+            },
+            {
+                "type": "major",
+                "conditionName": "Snowblind",
+                "mapDisplayName": "Pendola Pass",
+                "regions": {
+                    "europe": {
+                        "start": "2026-12-16T03:00:00.000Z",
+                        "end": "2026-12-16T05:00:00.000Z",
+                    }
+                },
+            },
+            "not a dict",
+            {"type": "major", "conditionName": "Broken", "mapDisplayName": "X", "regions": None},
+            {
+                "type": "major",
+                "conditionName": "Bad Times",
+                "mapDisplayName": "X",
+                "regions": {"europe": {"start": "nope", "end": "also-nope"}},
+            },
+            {
+                "type": "major",
+                "conditionName": "Reversed",
+                "mapDisplayName": "X",
+                "regions": {
+                    "europe": {
+                        "start": "2026-12-16T05:00:00.000Z",
+                        "end": "2026-12-16T04:00:00.000Z",
+                    }
+                },
+            },
+            {
+                "type": "huge",
+                "conditionName": "Bad Kind",
+                "mapDisplayName": "X",
+                "regions": {
+                    "europe": {
+                        "start": "2026-12-16T06:00:00.000Z",
+                        "end": "2026-12-16T07:00:00.000Z",
+                    }
+                },
+            },
+            {
+                "type": "minor",
+                "conditionName": "Bird City",
+                "mapDisplayName": "Buried City",
+                "regions": {
+                    "europe": {
+                        "start": "2026-12-16T04:00:00.000Z",
+                        "end": "2026-12-16T05:00:00.000Z",
+                    }
+                },
+            },
+        ]
+    }
+
+
+def occ(
+    map_name: str = "Pendola Pass",
+    condition: str = "Snowblind",
+    kind: str = "major",
+    start: datetime | None = None,
+    hours: float = 1.0,
+    region: str = "europe",
+) -> core.Occurrence:
+    begin = start or NOW.replace(minute=0, second=0, microsecond=0)
+    return core.Occurrence(
+        map_name, condition, kind, region, begin, begin + timedelta(hours=hours)
+    )
+
+
+class NormalizeTests(unittest.TestCase):
+    def test_parse_timestamp_variants(self):
+        expected = datetime(2026, 12, 15, 19, 0, tzinfo=UTC)
+        for raw in (
+            "2026-12-15T19:00:00.000Z",
+            "2026-12-15T19:00:00Z",
+            "2026-12-15T20:00:00+01:00",
+            "2026-12-15T19:00:00",
+        ):
+            with self.subTest(raw=raw):
+                parsed = core.parse_timestamp(raw)
+                self.assertEqual(parsed, expected)
+                self.assertEqual(parsed.tzinfo, UTC)
+
+    def test_normalize_filters_region_and_skips_bad_entries(self):
+        result = core.normalize(make_payload(), "europe")
+        self.assertEqual(
+            [(item.condition_name, item.kind) for item in result],
+            [("Snowblind", "major"), ("Bird City", "minor")],
+        )
+        self.assertTrue(all(item.region == "europe" for item in result))
+        self.assertEqual(result[0].start, datetime(2026, 12, 16, 3, 0, tzinfo=UTC))
+        self.assertEqual(result[0].end, datetime(2026, 12, 16, 5, 0, tzinfo=UTC))
+
+    def test_normalize_uses_the_requested_regions_window(self):
+        result = core.normalize(make_payload(), "brazil")
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].condition_name, "Bird City")
+        self.assertEqual(result[0].start, datetime(2026, 12, 16, 2, 0, tzinfo=UTC))
+        self.assertEqual(result[0].region, "brazil")
+
+    def test_normalize_empty_result_for_uncovered_region(self):
+        self.assertEqual(core.normalize(make_payload(), "oceania"), [])
+
+    def test_normalize_rejects_unknown_region_and_bad_payloads(self):
+        with self.assertRaises(ValueError):
+            core.normalize(make_payload(), "mars")
+        with self.assertRaises(ValueError):
+            core.normalize({}, "europe")
+        with self.assertRaises(ValueError):
+            core.normalize({"conditions": "nope"}, "europe")
+        with self.assertRaises(ValueError):
+            core.normalize([], "europe")  # type: ignore[arg-type]
+
+    def test_available_maps_and_conditions_ordering(self):
+        occurrences = [
+            core.Occurrence("The Blue Gate", "Harvester", "minor", "europe", NOW, NOW + timedelta(hours=1)),
+            core.Occurrence("Buried City", "Ceasefire", "major", "europe", NOW, NOW + timedelta(hours=1)),
+            core.Occurrence("Buried City", "bird city", "minor", "europe", NOW, NOW + timedelta(hours=1)),
+            core.Occurrence("Unknown Map", "Arc Frigate", "major", "europe", NOW, NOW + timedelta(hours=1)),
+        ]
+        self.assertEqual(
+            core.available_maps(occurrences),
+            ["Buried City", "The Blue Gate", "Unknown Map"],
+        )
+        self.assertEqual(
+            core.available_conditions(occurrences),
+            ["Arc Frigate", "bird city", "Ceasefire", "Harvester"],
+        )
+
+    def test_pair_key_and_status(self):
+        item = occ()
+        self.assertEqual(item.pair_key, "Pendola Pass::Snowblind")
+        self.assertEqual(core.split_pair_key(item.pair_key), ("Pendola Pass", "Snowblind"))
+        self.assertEqual(occ(start=NOW - timedelta(minutes=30)).status(NOW), "live")
+        self.assertEqual(occ(start=NOW).status(NOW), "live")
+        self.assertEqual(occ(start=NOW + timedelta(hours=1)).status(NOW), "upcoming")
+        self.assertEqual(occ(start=NOW - timedelta(hours=2)).status(NOW), "ended")
+        self.assertEqual(occ(start=NOW - timedelta(hours=1)).status(NOW), "ended")
+
+
+class RegionGuessTests(unittest.TestCase):
+    def test_region_for_tz(self):
+        cases = {
+            "Europe/London": "europe",
+            "Europe/Berlin": "europe",
+            "Atlantic/Canary": "europe",
+            "Africa/Johannesburg": "europe",
+            "UTC": "europe",
+            "America/New_York": "north-america",
+            "America/Los_Angeles": "north-america",
+            "Pacific/Honolulu": "north-america",
+            "America/Sao_Paulo": "brazil",
+            "America/Manaus": "brazil",
+            "America/Argentina/Buenos_Aires": "brazil",
+            "Asia/Tokyo": "east-asia",
+            "Asia/Singapore": "east-asia",
+            "Australia/Sydney": "oceania",
+            "Pacific/Auckland": "oceania",
+        }
+        for tz_name, expected in cases.items():
+            with self.subTest(tz=tz_name):
+                self.assertEqual(core.region_for_tz(tz_name), expected)
+        self.assertIsNone(core.region_for_tz(""))
+        self.assertIsNone(core.region_for_tz(None))
+        self.assertIsNone(core.region_for_tz("Mars/Olympus"))
+
+    def test_region_for_offset(self):
+        self.assertEqual(core.region_for_offset(12), "oceania")
+        self.assertEqual(core.region_for_offset(9.5), "oceania")
+        self.assertEqual(core.region_for_offset(9), "east-asia")
+        self.assertEqual(core.region_for_offset(4), "east-asia")
+        self.assertEqual(core.region_for_offset(3.5), "europe")
+        self.assertEqual(core.region_for_offset(0), "europe")
+        self.assertEqual(core.region_for_offset(-1), "europe")
+        self.assertEqual(core.region_for_offset(-2), "brazil")
+        self.assertEqual(core.region_for_offset(-3), "brazil")
+        self.assertEqual(core.region_for_offset(-5), "north-america")
+        self.assertEqual(core.region_for_offset(-8), "north-america")
+
+    def test_guess_region_prefers_timezone_then_offset(self):
+        self.assertEqual(core.guess_region("Asia/Tokyo"), "east-asia")
+        self.assertEqual(core.guess_region("Mars/Olympus", utc_offset_hours=10), "oceania")
+        self.assertEqual(core.guess_region("", utc_offset_hours=-5), "north-america")
+        self.assertIn(core.guess_region(), core.REGIONS)
+
+    def test_system_timezone_name_sources(self):
+        self.assertEqual(core.system_timezone_name({"TZ": "Asia/Tokyo"}), "Asia/Tokyo")
+        self.assertEqual(core.system_timezone_name({"TZ": ":Europe/Paris"}), "Europe/Paris")
+        self.assertIsNone(
+            core.system_timezone_name(
+                {},
+                timezone_file="/nonexistent/timezone",
+                localtime_path="/nonexistent/localtime",
+            )
+        )
+        handle = tempfile.NamedTemporaryFile("w", suffix=".tz", delete=False)
+        try:
+            handle.write("America/Chicago\n")
+            handle.close()
+            found = core.system_timezone_name(
+                {},
+                timezone_file=handle.name,
+                localtime_path="/nonexistent/localtime",
+            )
+        finally:
+            os.unlink(handle.name)
+        self.assertEqual(found, "America/Chicago")
+
+
+class FiltersTests(unittest.TestCase):
+    def setUp(self):
+        self.snowblind = occ("Pendola Pass", "Snowblind", "major", NOW - timedelta(minutes=30))
+        self.bird = occ("Buried City", "Bird City", "minor", NOW + timedelta(hours=1))
+        self.ceasefire = occ("Spaceport", "Ceasefire", "major", NOW + timedelta(hours=5))
+        self.harvester = occ("Dam Battlegrounds", "Harvester", "minor", NOW + timedelta(hours=20))
+        self.night = occ("Riven Tides", "Night Raid", "major", NOW - timedelta(hours=3))
+        self.occurrences = [
+            self.snowblind,
+            self.bird,
+            self.ceasefire,
+            self.harvester,
+            self.night,
+        ]
+
+    @staticmethod
+    def names(filtered):
+        return [item.condition_name for item in filtered]
+
+    def filter(self, filters, **kwargs):
+        return core.apply_filters(self.occurrences, filters, NOW, **kwargs)
+
+    def test_window_filters(self):
+        def filtered(window):
+            return self.filter(core.Filters(window=window))
+
+        self.assertEqual(self.names(filtered("live")), ["Snowblind"])
+        self.assertEqual(self.names(filtered("6h")), ["Snowblind", "Bird City", "Ceasefire"])
+        self.assertEqual(self.names(filtered("12h")), ["Snowblind", "Bird City", "Ceasefire"])
+        self.assertEqual(
+            self.names(filtered("24h")),
+            ["Snowblind", "Bird City", "Ceasefire", "Harvester"],
+        )
+        self.assertEqual(
+            self.names(filtered("upcoming")),
+            ["Snowblind", "Bird City", "Ceasefire", "Harvester"],
+        )
+        self.assertEqual(
+            self.names(filtered("all")),
+            ["Night Raid", "Snowblind", "Bird City", "Ceasefire", "Harvester"],
+        )
+
+    def test_map_and_condition_selection_semantics(self):
+        only_pendola = self.filter(core.Filters(maps=("Pendola Pass",), window="all"))
+        self.assertEqual(self.names(only_pendola), ["Snowblind"])
+        self.assertEqual(self.filter(core.Filters(maps=(), window="all")), [])
+        selected = self.filter(
+            core.Filters(conditions=("Snowblind", "Night Raid"), window="all")
+        )
+        self.assertEqual(self.names(selected), ["Night Raid", "Snowblind"])
+        self.assertEqual(self.filter(core.Filters(conditions=(), window="all")), [])
+
+    def test_kind_and_search_filters(self):
+        majors = self.filter(core.Filters(kind="major", window="all"))
+        self.assertEqual(self.names(majors), ["Night Raid", "Snowblind", "Ceasefire"])
+        minors = self.filter(core.Filters(kind="minor", window="all"))
+        self.assertEqual(self.names(minors), ["Bird City", "Harvester"])
+
+        def searched(query):
+            return self.filter(core.Filters(window="all", search=query))
+
+        self.assertEqual(self.names(searched("bird")), ["Bird City"])
+        self.assertEqual(self.names(searched("  PENDOLA ")), ["Snowblind"])
+        self.assertEqual(self.names(searched("cease")), ["Ceasefire"])
+        self.assertEqual(searched("zzz"), [])
+
+    def test_starred_and_note_filters(self):
+        favorites = {self.snowblind.pair_key}
+        starred = self.filter(core.Filters(window="all", only_starred=True), favorites=favorites)
+        self.assertEqual(self.names(starred), ["Snowblind"])
+
+        blank_notes = {self.ceasefire.pair_key: "   "}
+        self.assertEqual(
+            self.filter(core.Filters(window="all", has_note=True), notes=blank_notes), []
+        )
+        real_notes = {self.ceasefire.pair_key: "farm this"}
+        self.assertEqual(
+            self.names(self.filter(core.Filters(window="all", has_note=True), notes=real_notes)),
+            ["Ceasefire"],
+        )
+
+    def test_combined_filters(self):
+        filtered = self.filter(
+            core.Filters(
+                kind="minor",
+                window="6h",
+                maps=("Buried City", "Dam Battlegrounds"),
+            )
+        )
+        self.assertEqual(self.names(filtered), ["Bird City"])
+
+    def test_filters_dict_roundtrip(self):
+        original = core.Filters(
+            maps=("Buried City",),
+            conditions=("Snowblind",),
+            kind="major",
+            window="24h",
+            search="snow",
+            only_starred=True,
+            has_note=True,
+        )
+        self.assertEqual(core.Filters.from_dict(original.to_dict()), original)
+        self.assertEqual(core.Filters.from_dict(core.Filters(maps=()).to_dict()).maps, ())
+        self.assertIsNone(core.Filters().maps)
+
+    def test_filters_from_dict_tolerates_garbage(self):
+        self.assertEqual(core.Filters.from_dict(None), core.Filters())
+        self.assertEqual(core.Filters.from_dict("nope"), core.Filters())
+        self.assertEqual(core.Filters.from_dict([1, 2]), core.Filters())
+        parsed = core.Filters.from_dict(
+            {
+                "maps": "bad",
+                "conditions": [1, "A", None],
+                "kind": "huge",
+                "window": "forever",
+                "search": 5,
+                "only_starred": 1,
+                "has_note": 0,
+            }
+        )
+        self.assertIsNone(parsed.maps)
+        self.assertEqual(parsed.conditions, ("A",))
+        self.assertEqual(parsed.kind, "all")
+        self.assertEqual(parsed.window, "upcoming")
+        self.assertEqual(parsed.search, "")
+        self.assertTrue(parsed.only_starred)
+        self.assertFalse(parsed.has_note)
+
+
+class GroupingAndFormattingTests(unittest.TestCase):
+    def test_group_slots_merges_same_start_and_takes_latest_end(self):
+        first = occ("Pendola Pass", "Snowblind", "major", NOW, 1.0)
+        second = occ("The Blue Gate", "Ceasefire", "major", NOW, 2.0)
+        third = occ("Buried City", "Bird City", "minor", NOW + timedelta(hours=1), 1.0)
+        slots = core.group_slots([third, second, first])
+        self.assertEqual([slot.start for slot in slots], [NOW, NOW + timedelta(hours=1)])
+        self.assertEqual(slots[0].end, NOW + timedelta(hours=2))
+        self.assertEqual(len(slots[0].items), 2)
+        self.assertEqual(
+            [item.map_name for item in slots[0].items], ["Pendola Pass", "The Blue Gate"]
+        )
+        self.assertEqual(slots[0].status(NOW), "live")
+        self.assertEqual(slots[1].status(NOW), "upcoming")
+        ended = core.Slot(NOW, NOW + timedelta(hours=1), (first,))
+        self.assertEqual(ended.status(NOW + timedelta(hours=1)), "ended")
+        self.assertEqual(core.group_slots([]), [])
+
+    def test_group_days_uses_given_timezone(self):
+        slots = core.group_slots(
+            [
+                occ(start=datetime(2026, 12, 16, 23, 0, tzinfo=UTC)),
+                occ(start=datetime(2026, 12, 17, 1, 0, tzinfo=UTC)),
+            ]
+        )
+        utc_days = core.group_days(slots, timezone.utc)
+        self.assertEqual(
+            [day for day, _ in utc_days], [date(2026, 12, 16), date(2026, 12, 17)]
+        )
+        self.assertEqual(len(utc_days[0][1]), 1)
+        berlin_days = core.group_days(slots, timezone(timedelta(hours=1)))
+        self.assertEqual([day for day, _ in berlin_days], [date(2026, 12, 17)])
+        self.assertEqual(len(berlin_days[0][1]), 2)
+
+    def test_format_helpers(self):
+        self.assertEqual(core.format_countdown(timedelta(seconds=30)), "<1m")
+        self.assertEqual(core.format_countdown(timedelta(minutes=12, seconds=59)), "12m")
+        self.assertEqual(core.format_countdown(timedelta(hours=1, minutes=5)), "1h 05m")
+        self.assertEqual(core.format_countdown(timedelta(days=2, hours=4)), "2d 4h")
+        self.assertEqual(core.format_countdown(timedelta(0)), "now")
+        self.assertEqual(core.format_countdown(timedelta(seconds=-5)), "now")
+
+        start = datetime(2026, 12, 16, 19, 0, tzinfo=UTC)
+        self.assertEqual(
+            core.format_time_range(start, start + timedelta(hours=1), UTC), "19:00–20:00"
+        )
+        self.assertEqual(
+            core.format_time_range(start, start + timedelta(hours=7), UTC),
+            "19:00–Thu 02:00",
+        )
+        label = core.format_day_label(date(2026, 12, 16))
+        self.assertIn("16", label)
+        self.assertEqual(len(label.split()), 3)
+
+    def test_countdown_text_and_progress(self):
+        live = occ(start=NOW - timedelta(minutes=15), hours=1)
+        self.assertEqual(core.countdown_text(live, NOW), "ends in 45m")
+        upcoming = occ(start=NOW + timedelta(hours=2))
+        self.assertEqual(core.countdown_text(upcoming, NOW), "starts in 2h 00m")
+        ended = occ(start=NOW - timedelta(hours=2))
+        self.assertEqual(core.countdown_text(ended, NOW), "ended 1h 00m ago")
+        self.assertAlmostEqual(core.progress_fraction(live, NOW), 0.25)
+        self.assertEqual(core.progress_fraction(live, NOW - timedelta(hours=5)), 0.0)
+        self.assertEqual(core.progress_fraction(live, NOW + timedelta(hours=5)), 1.0)
+        live_slot = core.group_slots([live])[0]
+        self.assertEqual(core.slot_countdown_text(live_slot, NOW), "ends in 45m")
+        upcoming_slot = core.group_slots([upcoming])[0]
+        self.assertEqual(core.slot_countdown_text(upcoming_slot, NOW), "in 2h 00m")
+        ended_slot = core.group_slots([ended])[0]
+        self.assertEqual(core.slot_countdown_text(ended_slot, NOW), "ended 1h 00m ago")
+
+
+class LookupHelperTests(unittest.TestCase):
+    def test_next_for_pair_and_next_starting_after(self):
+        live = occ("Pendola Pass", "Snowblind", "major", NOW - timedelta(minutes=10))
+        later = occ("Pendola Pass", "Snowblind", "major", NOW + timedelta(hours=3))
+        other = occ("Buried City", "Bird City", "minor", NOW + timedelta(hours=1))
+        ended = occ("Pendola Pass", "Snowblind", "major", NOW - timedelta(hours=4))
+        key = live.pair_key
+        self.assertEqual(core.next_for_pair([ended, later, live, other], key, NOW), live)
+        self.assertIsNone(core.next_for_pair([ended, other], key, NOW))
+        self.assertEqual(
+            core.next_starting_after([live, later, other], "Pendola Pass", NOW), later
+        )
+        self.assertIsNone(core.next_starting_after([other], "Pendola Pass", NOW))
+        self.assertIsNone(core.next_for_pair([], key, NOW))
+
+    def test_data_horizon(self):
+        self.assertIsNone(core.data_horizon([]))
+        early = occ(start=NOW, hours=1)
+        late = occ(start=NOW + timedelta(hours=5), hours=2)
+        self.assertEqual(core.data_horizon([early, late]), NOW + timedelta(hours=7))
+        self.assertEqual(core.data_horizon([early]), early.end)
+
+    def test_label_tables_cover_all_values(self):
+        for region in core.REGIONS:
+            self.assertIn(region, core.REGION_LABELS)
+        for kind in core.KINDS:
+            self.assertIn(kind, core.KIND_LABELS)
+        for window in core.WINDOW_LABELS:
+            self.assertIn(window, ("live", "6h", "12h", "24h", "upcoming", "all"))
+        self.assertEqual(set(core.WINDOW_SPANS), {"6h", "12h", "24h"})
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+
+
