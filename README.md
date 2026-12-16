@@ -11,18 +11,25 @@ conditions you want to remember.
 ## Features
 
 - **Live now tab** — one row per map: what is active right now (progress bar +
-  countdown until it ends) and the next upcoming change on that map. The
-  time-window filter does not hide live items here.
+  countdown until it ends) and the next upcoming change on that map. Live cards
+  ignore the time-window filter; the “Next:” line respects it and says so when
+  the next item falls outside the selected window.
 - **Schedule tab** — every occurrence the API provides (grouped by local day
   and hourly slot) with `LIVE` / countdown / `ENDED` markers, colored
-  `MAJOR` / `MINOR` badges and per-card countdowns.
+  `MAJOR` / `MINOR` badges and per-card countdowns. The header shows the match
+  count plus a one-line summary of the active filters, and an empty result
+  explains *which* filter is hiding items (e.g. “No conditions selected”, or
+  “1 occurrence matches your other filters but falls outside the ‘Next 6 h’
+  time window” with a *Show all upcoming* button).
 - **Saved ★ tab** — your starred map+condition pairs with their next occurrence,
   a note preview, and **Export / Import JSON** backup + *Clear all*.
 - **Filters** — free-text search (map or condition), time window (`Live now`,
-  `Next 6 h`, `Next 12 h`, `Next 24 h`, `All upcoming`, `Everything incl.
-  ended`), condition type (`All`/`Major`/`Minor`), multi-select **Maps**,
-  multi-select **Conditions**, *Only starred ★*, *Has note ✎*, and *Reset
-  filters*. Filters, favorites, notes and region persist between runs.
+  `Next 6 h`, `Next 12 h`, `Next 24 h`, `All upcoming`, `All (incl. ended)`),
+  condition type (`All`/`Major`/`Minor`), multi-select **Maps**, multi-select
+  **Conditions**, *Only starred ★*, *Has note ✎*, and *Reset filters*. All
+  checkboxes are visible in the sidebar at the default window size (two-column
+  lists, single scroll area). Filters, favorites, notes and region persist
+  between runs.
 - **Remember + notes** — click `☆ Save` to star a map+condition pair (it stays
   starred across recurring slots and as the API window rolls forward); click
   `Note…` / `Edit note…` to attach a note. Notes are shown as snippets on
@@ -53,6 +60,36 @@ python3 main.py
 
 Keyboard: `F5` refresh · `Ctrl+F` focus search · `Esc` close note dialog ·
 `Ctrl+Enter` save note.
+
+## Window identity, taskbar entry and icon (Linux/KDE)
+
+tkinter gives every window the generic X11 class `WM_CLASS = ("tk", "Tk")` and
+no icon. Desktop environments match windows to `.desktop` entries by that class
+(`StartupWMClass`), so if another Tk app on your system claims
+`StartupWMClass=Tk` (for example a `~/.local/share/applications/jelaid.desktop`
+from another Python/tkinter project), KDE Plasma will show this window with
+**that** app's icon and merge it into that app's taskbar slot.
+
+This app avoids the collision:
+
+- It is created with `baseName`/`className` `arcraiders-conditions`, so the
+  window reports `WM_CLASS = ("arcraiders-conditions", "Arcraiders-conditions")`
+  — a class no other desktop entry claims.
+- It sets its own window icon (`arc_conditions/assets/icon.png`, 64/32/16 px
+  via `wm iconphoto`, i.e. the `_NET_WM_ICON` hint).
+
+So it gets its own taskbar entry and icon without any setup (it runs under
+XWayland on Wayland sessions, where the same hints apply). Optionally install a
+desktop entry so it also has a proper name/icon and can be pinned:
+
+```bash
+cp assets/arcraiders-conditions.desktop ~/.local/share/applications/
+mkdir -p ~/.local/share/icons/hicolor/64x64/apps
+cp arc_conditions/assets/icon.png ~/.local/share/icons/hicolor/64x64/apps/arcraiders-conditions.png
+```
+
+Adjust `Exec=`/`Path=` in the `.desktop` file if you move the repo; keep
+`StartupWMClass=arcraiders-conditions`.
 
 ## What the API gives us
 
@@ -113,12 +150,17 @@ occurrence of that pair and survive the rolling API window.
 main.py                     entry point (`python3 main.py`)
 arc_conditions/
   api.py                    fetch + 60 s in-memory cache + ApiError
-  core.py                   pure logic: parsing, region guess, filters, slots, formatting
+  core.py                   pure logic: parsing, region guess, filters, slots, formatting,
+                            filter summaries / empty-result explanations
   store.py                  JSON persistence (favorites, notes, filters, region)
   ui.py                     tkinter UI (Live now / Schedule / Saved tabs, note dialog)
+  assets/icon.png           64x64 window icon (also used by the desktop entry)
+assets/
+  arcraiders-conditions.desktop   optional Linux/KDE desktop entry
 tests/
   test_core.py              parsing, region guessing, filters, grouping, formatting
   test_store_api.py         persistence round-trips, corrupt files, API cache/errors
+  test_ui.py                display-dependent UI tests (skipped without a display)
 docs/screenshots/           screenshots used in this README
 ```
 
@@ -128,8 +170,14 @@ docs/screenshots/           screenshots used in this README
 python3 -m unittest discover -s tests -t . -v
 ```
 
-The tests need no display and no network (the API cache tests use a stub
-opener).
+- `test_core.py` / `test_store_api.py` need no display and no network (the API
+  cache tests use a stub opener).
+- `test_ui.py` drives the real UI with a stub payload: it checks that every
+  filter checkbox is visible and clickable at the default window size, performs
+  real clicks to select a map + condition, covers the empty-state explanations,
+  and verifies the X11 `WM_CLASS` / `_NET_WM_ICON` hints. It is skipped
+  automatically when Tk cannot open a display; on a headless machine run it
+  with `xvfb-run -a python3 -m unittest tests.test_ui`.
 
 ## Limitations / notes
 

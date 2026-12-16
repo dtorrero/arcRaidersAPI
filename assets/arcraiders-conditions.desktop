@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Arc Raiders Conditions
+Comment=View and filter Arc Raiders map conditions, with saved items and notes
+Exec=python3 /home/sprinter/CodebergProjects/arcRaidersAPI/main.py
+Path=/home/sprinter/CodebergProjects/arcRaidersAPI
+Icon=arcraiders-conditions
+Terminal=false
+StartupNotify=true
+StartupWMClass=arcraiders-conditions
+Categories=Game;Utility;
+Keywords=arc;raiders;map;conditions;schedule;

@@ -475,6 +475,124 @@ class LookupHelperTests(unittest.TestCase):
         self.assertEqual(set(core.WINDOW_SPANS), {"6h", "12h", "24h"})
 
 
+class WindowAndExplanationTests(unittest.TestCase):
+    def setUp(self):
+        self.live = occ("Pendola Pass", "Snowblind", "major", NOW - timedelta(minutes=30))
+        self.soon = occ("Buried City", "Bird City", "minor", NOW + timedelta(hours=1))
+        self.later = occ("Pendola Pass", "Ceasefire", "major", NOW + timedelta(hours=9))
+        self.ended = occ("Riven Tides", "Night Raid", "major", NOW - timedelta(hours=3))
+        self.items = [self.live, self.soon, self.later, self.ended]
+
+    def test_matches_window(self):
+        self.assertTrue(core.matches_window(self.live, "live", NOW))
+        self.assertFalse(core.matches_window(self.soon, "live", NOW))
+        self.assertFalse(core.matches_window(self.ended, "live", NOW))
+        self.assertTrue(core.matches_window(self.live, "upcoming", NOW))
+        self.assertFalse(core.matches_window(self.ended, "upcoming", NOW))
+        self.assertTrue(core.matches_window(self.soon, "6h", NOW))
+        self.assertFalse(core.matches_window(self.later, "6h", NOW))
+        self.assertTrue(core.matches_window(self.later, "12h", NOW))
+        self.assertFalse(core.matches_window(self.ended, "24h", NOW))
+        self.assertTrue(core.matches_window(self.ended, "all", NOW))
+        self.assertTrue(core.matches_window(self.ended, "unknown-window", NOW))
+
+    def test_describe_filters(self):
+        self.assertEqual(
+            core.describe_filters(core.Filters()),
+            "Window: All upcoming · Maps: all · Conditions: all",
+        )
+        detailed = core.describe_filters(
+            core.Filters(
+                maps=("Pendola Pass",),
+                conditions=("Ceasefire",),
+                kind="major",
+                window="6h",
+                search=" snow ",
+                only_starred=True,
+                has_note=True,
+            ),
+            map_count=7,
+            condition_count=17,
+        )
+        self.assertEqual(
+            detailed,
+            "Window: Next 6 h · Maps: Pendola Pass · Conditions: Ceasefire · "
+            "Type: Major · Search: “snow” · Only starred ★ · Has note ✎",
+        )
+        counted = core.describe_filters(
+            core.Filters(maps=tuple("ABCDEFGH"), conditions=tuple("ABCDEFG")),
+            map_count=8,
+            condition_count=17,
+        )
+        self.assertIn("Maps: 8/8", counted)
+        self.assertIn("Conditions: 7/17", counted)
+        empty = core.describe_filters(core.Filters(maps=(), conditions=()))
+        self.assertIn("Maps: none", empty)
+        self.assertIn("Conditions: none", empty)
+
+    def test_explain_empty_unselected_groups(self):
+        no_maps = core.explain_empty(self.items, core.Filters(maps=()), NOW)
+        self.assertIn("No maps selected", no_maps.text)
+        self.assertFalse(no_maps.suggest_all_upcoming)
+        no_conds = core.explain_empty(self.items, core.Filters(conditions=()), NOW)
+        self.assertIn("No conditions selected", no_conds.text)
+        self.assertFalse(no_conds.suggest_all_upcoming)
+
+    def test_explain_empty_time_window(self):
+        filters = core.Filters(
+            maps=("Pendola Pass",), conditions=("Ceasefire",), window="6h"
+        )
+        explanation = core.explain_empty(self.items, filters, NOW)
+        self.assertIn("falls outside the “Next 6 h” time window", explanation.text)
+        self.assertTrue(explanation.text.startswith("1 occurrence matches"))
+        self.assertTrue(explanation.suggest_all_upcoming)
+
+        live_only = core.Filters(window="live", maps=("Pendola Pass",), conditions=("Ceasefire",))
+        live_explanation = core.explain_empty(self.items, live_only, NOW)
+        self.assertIn("outside the “Live now” time window", live_explanation.text)
+        self.assertTrue(live_explanation.suggest_all_upcoming)
+
+        many = core.explain_empty(
+            self.items,
+            core.Filters(window="live", conditions=("Bird City", "Ceasefire")),
+            NOW,
+        )
+        self.assertEqual(
+            many.text,
+            "2 occurrences match your other filters but fall outside the “Live now” time window.",
+        )
+
+    def test_explain_empty_kind_search_starred_note(self):
+        kind = core.explain_empty(
+            self.items, core.Filters(conditions=("Snowblind",), kind="minor"), NOW
+        )
+        self.assertIn("none are “minor” conditions", kind.text)
+
+        search = core.explain_empty(self.items, core.Filters(search="zzz"), NOW)
+        self.assertIn("search “zzz”", search.text)
+
+        starred = core.explain_empty(
+            self.items, core.Filters(only_starred=True), NOW, favorites=()
+        )
+        self.assertIn("none are starred", starred.text)
+
+        noted = core.explain_empty(self.items, core.Filters(has_note=True), NOW, notes={})
+        self.assertIn("none have a note", noted.text)
+
+    def test_explain_empty_fallback(self):
+        filters = core.Filters(maps=("Pendola Pass",), conditions=("Bird City",))
+        fallback = core.explain_empty(self.items, filters, NOW)
+        self.assertEqual(fallback.text, "Nothing matches the current filters.")
+        self.assertFalse(fallback.suggest_all_upcoming)
+        all_window = core.Filters(
+            maps=("Pendola Pass",), conditions=("Bird City",), window="all"
+        )
+        self.assertEqual(
+            core.explain_empty(self.items, all_window, NOW).text,
+            "Nothing matches the current filters.",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 

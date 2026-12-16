@@ -7,7 +7,7 @@ unit-tested with the standard library only.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -40,7 +40,7 @@ WINDOW_LABELS = {
     "12h": "Next 12 h",
     "24h": "Next 24 h",
     "upcoming": "All upcoming",
-    "all": "Everything (incl. ended)",
+    "all": "All (incl. ended)",
 }
 WINDOW_SPANS = {
     "6h": timedelta(hours=6),
@@ -328,6 +328,18 @@ class Filters:
         )
 
 
+def matches_window(occurrence: Occurrence, window: str, now: datetime) -> bool:
+    """Whether ``occurrence`` passes the given time-window filter."""
+    if window == "live":
+        return occurrence.start <= now < occurrence.end
+    if window == "upcoming":
+        return occurrence.end > now
+    span = WINDOW_SPANS.get(window)
+    if span is None:  # "all" (or an unknown value) lets everything through
+        return True
+    return occurrence.end > now and occurrence.start <= now + span
+
+
 def apply_filters(
     occurrences: Iterable[Occurrence],
     filters: Filters,
@@ -339,7 +351,6 @@ def apply_filters(
     fav = set(favorites or ())
     note_map = notes or {}
     query = filters.search.strip().casefold()
-    span = WINDOW_SPANS.get(filters.window)
     matched: list[Occurrence] = []
     for occ in occurrences:
         if filters.maps is not None and occ.map_name not in filters.maps:
@@ -348,15 +359,8 @@ def apply_filters(
             continue
         if filters.kind != "all" and occ.kind != filters.kind:
             continue
-        if filters.window == "live":
-            if not (occ.start <= now < occ.end):
-                continue
-        elif filters.window == "upcoming":
-            if occ.end <= now:
-                continue
-        elif span is not None:
-            if occ.end <= now or occ.start > now + span:
-                continue
+        if not matches_window(occ, filters.window, now):
+            continue
         if query:
             if query not in occ.map_name.casefold() and query not in occ.condition_name.casefold():
                 continue
@@ -367,6 +371,114 @@ def apply_filters(
         matched.append(occ)
     matched.sort(key=sort_key)
     return matched
+
+
+@dataclass(frozen=True)
+class EmptyExplanation:
+    """Why a filtered view is empty, plus an optional suggested action."""
+
+    text: str
+    suggest_all_upcoming: bool = False
+
+
+def describe_filters(
+    filters: Filters,
+    map_count: int | None = None,
+    condition_count: int | None = None,
+) -> str:
+    """Short human-readable summary of the active filters."""
+    parts = [f"Window: {WINDOW_LABELS.get(filters.window, filters.window)}"]
+
+    def selection(names: tuple[str, ...] | None, label: str, total: int | None) -> str:
+        if names is None:
+            return f"{label}: all"
+        if not names:
+            return f"{label}: none"
+        if total and len(names) > 2:
+            return f"{label}: {len(names)}/{total}"
+        return f"{label}: {', '.join(names)}"
+
+    parts.append(selection(filters.maps, "Maps", map_count))
+    parts.append(selection(filters.conditions, "Conditions", condition_count))
+    if filters.kind != "all":
+        parts.append(f"Type: {KIND_LABELS.get(filters.kind, filters.kind)}")
+    if filters.search.strip():
+        parts.append(f"Search: “{filters.search.strip()}”")
+    if filters.only_starred:
+        parts.append("Only starred ★")
+    if filters.has_note:
+        parts.append("Has note ✎")
+    return " · ".join(parts)
+
+
+def explain_empty(
+    occurrences: Iterable[Occurrence],
+    filters: Filters,
+    now: datetime,
+    favorites: Iterable[str] = (),
+    notes: Mapping[str, str] | None = None,
+) -> EmptyExplanation:
+    """Explain why ``apply_filters`` returned nothing, suggesting what to relax."""
+    if filters.maps is not None and not filters.maps:
+        return EmptyExplanation("No maps selected — tick at least one map under MAPS.")
+    if filters.conditions is not None and not filters.conditions:
+        return EmptyExplanation(
+            "No conditions selected — tick at least one condition under CONDITIONS."
+        )
+
+    items = list(occurrences)
+    fav = list(favorites or ())
+    note_map = notes or {}
+
+    def found_with(candidate: Filters) -> int:
+        return len(apply_filters(items, candidate, now, fav, note_map))
+
+    def subject(count: int) -> str:
+        if count == 1:
+            return "1 occurrence"
+        return f"{count} occurrences"
+
+    def verb(count: int) -> str:
+        return "matches" if count == 1 else "match"
+
+    if filters.window not in ("upcoming", "all"):
+        found = found_with(replace(filters, window="upcoming"))
+        if found:
+            label = WINDOW_LABELS.get(filters.window, filters.window)
+            return EmptyExplanation(
+                f"{subject(found)} {verb(found)} your other filters but "
+                f"{'falls' if found == 1 else 'fall'} outside the “{label}” time window.",
+                suggest_all_upcoming=True,
+            )
+    if filters.kind != "all":
+        found = found_with(replace(filters, kind="all"))
+        if found:
+            label = KIND_LABELS.get(filters.kind, filters.kind).lower()
+            return EmptyExplanation(
+                f"{subject(found)} {verb(found)}, but none are “{label}” conditions."
+            )
+    if filters.search.strip():
+        found = found_with(replace(filters, search=""))
+        if found:
+            return EmptyExplanation(
+                f"{subject(found)} {verb(found)}, but none for the search "
+                f"“{filters.search.strip()}”."
+            )
+    if filters.only_starred:
+        found = found_with(replace(filters, only_starred=False))
+        if found:
+            return EmptyExplanation(
+                f"{subject(found)} {verb(found)}, but none are starred — "
+                "untick “Only starred ★”."
+            )
+    if filters.has_note:
+        found = found_with(replace(filters, has_note=False))
+        if found:
+            return EmptyExplanation(
+                f"{subject(found)} {verb(found)}, but none have a note — "
+                "untick “Has note ✎”."
+            )
+    return EmptyExplanation("Nothing matches the current filters.")
 
 
 @dataclass(frozen=True)

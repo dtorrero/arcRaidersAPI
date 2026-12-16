@@ -9,6 +9,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 from collections import defaultdict
 from datetime import datetime, timezone
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
@@ -164,13 +165,17 @@ class App(tk.Tk):
         fetcher: Callable[..., dict[str, Any]] | None = None,
         autostart: bool = True,
     ) -> None:
-        super().__init__()
+        # A unique WM_CLASS keeps the window from being matched to the desktop
+        # entries of other Tk apps (Tk's default class is the generic "Tk").
+        super().__init__(baseName="arcraiders-conditions", className="arcraiders-conditions")
         self.title("Arc Raiders · Map Conditions")
-        self.geometry("1240x800")
-        self.minsize(1000, 620)
+        self.geometry("1300x900")
+        self.minsize(1020, 640)
         self.configure(bg=COLORS["bg"])
         self.rowconfigure(1, weight=1)
         self.columnconfigure(1, weight=1)
+        self._icon_images: list[tk.PhotoImage] = []
+        self._set_window_icon()
 
         self._fetcher = fetcher or api.fetch_conditions
         self._state = store.load_state()
@@ -223,6 +228,24 @@ class App(tk.Tk):
 
 
     # ------------------------------------------------------------------ setup
+
+    def _set_window_icon(self) -> None:
+        icon_path = Path(__file__).resolve().parent / "assets" / "icon.png"
+        if not icon_path.exists():
+            return
+        try:
+            base = tk.PhotoImage(file=str(icon_path))
+        except tk.TclError:
+            return
+        images = [base]
+        for factor in (2, 4):
+            if base.width() // factor >= 16:
+                images.append(base.subsample(factor, factor))
+        try:
+            self.iconphoto(True, *images)
+        except tk.TclError:
+            return
+        self._icon_images = images
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self)
@@ -289,6 +312,8 @@ class App(tk.Tk):
 
         style.configure("TCheckbutton", background=COLORS["bg"], foreground=COLORS["text"], focuscolor=COLORS["bg"], indicatorcolor=COLORS["card"])
         style.map("TCheckbutton", background=[("active", COLORS["bg"])], indicatorcolor=[("selected", COLORS["accent"])], foreground=[("disabled", COLORS["dim"])])
+        style.configure("Small.TCheckbutton", background=COLORS["bg"], foreground=COLORS["text"], focuscolor=COLORS["bg"], indicatorcolor=COLORS["card"], font=self._font_small, padding=(0, 0))
+        style.map("Small.TCheckbutton", background=[("active", COLORS["bg"])], indicatorcolor=[("selected", COLORS["accent"])], foreground=[("disabled", COLORS["dim"])])
         style.configure("TRadiobutton", background=COLORS["bg"], foreground=COLORS["text"], focuscolor=COLORS["bg"], indicatorcolor=COLORS["card"])
         style.map("TRadiobutton", background=[("active", COLORS["bg"])], indicatorcolor=[("selected", COLORS["accent"])])
         style.configure("TLabelframe", background=COLORS["bg"], bordercolor=COLORS["border"], relief="solid")
@@ -350,14 +375,14 @@ class App(tk.Tk):
         wrapper = ttk.Frame(self, padding=(12, 0, 6, 10))
         wrapper.grid(row=1, column=0, sticky="nsew")
         wrapper.rowconfigure(0, weight=1)
-        wrapper.columnconfigure(0, minsize=284, weight=1)
+        wrapper.columnconfigure(0, minsize=352, weight=1)
         self._sidebar_scroll = ScrollFrame(wrapper, bg=COLORS["bg"])
         self._sidebar_scroll.grid(row=0, column=0, sticky="nsew")
-        self._sidebar_scroll.canvas.configure(width=266)
+        self._sidebar_scroll.canvas.configure(width=336)
         body = self._sidebar_scroll.body
         pad = 10
 
-        ttk.Label(body, text="SEARCH", style="Heading.TLabel").pack(anchor="w", padx=pad, pady=(6, 3))
+        ttk.Label(body, text="SEARCH", style="Heading.TLabel").pack(anchor="w", padx=pad, pady=(6, 2))
         search_row = ttk.Frame(body)
         search_row.pack(fill="x", padx=pad)
         self._search_var = tk.StringVar(value=self._filters.search)
@@ -366,60 +391,67 @@ class App(tk.Tk):
         ttk.Button(search_row, text="✕", width=3, command=self._clear_search).pack(side="left", padx=(4, 0))
         self._search_var.trace_add("write", self._on_search_typed)
 
-        ttk.Label(body, text="TIME WINDOW", style="Heading.TLabel").pack(anchor="w", padx=pad, pady=(14, 2))
+        ttk.Label(body, text="TIME WINDOW", style="Heading.TLabel").pack(anchor="w", padx=pad, pady=(10, 2))
         self._window_var = tk.StringVar(value=self._filters.window)
-        for key, label in core.WINDOW_LABELS.items():
+        window_grid = ttk.Frame(body)
+        window_grid.pack(fill="x", padx=pad)
+        for index, (key, label) in enumerate(core.WINDOW_LABELS.items()):
+            row, column = divmod(index, 2)
             ttk.Radiobutton(
-                body, text=label, value=key, variable=self._window_var,
+                window_grid, text=label, value=key, variable=self._window_var,
                 command=self._on_filter_widget_changed,
-            ).pack(anchor="w", padx=pad)
+            ).grid(row=row, column=column, sticky="w")
+        for column in (0, 1):
+            window_grid.columnconfigure(column, weight=1, uniform="window")
 
-        ttk.Label(body, text="CONDITION TYPE", style="Heading.TLabel").pack(anchor="w", padx=pad, pady=(14, 2))
+        ttk.Label(body, text="CONDITION TYPE", style="Heading.TLabel").pack(anchor="w", padx=pad, pady=(10, 2))
         self._kind_var = tk.StringVar(value=self._filters.kind)
+        kind_row = ttk.Frame(body)
+        kind_row.pack(fill="x", padx=pad)
         for key, label in core.KIND_LABELS.items():
             ttk.Radiobutton(
-                body, text=label, value=key, variable=self._kind_var,
+                kind_row, text=label, value=key, variable=self._kind_var,
                 command=self._on_filter_widget_changed,
-            ).pack(anchor="w", padx=pad)
+            ).pack(side="left", padx=(0, 14))
 
         maps_head = ttk.Frame(body)
-        maps_head.pack(fill="x", padx=pad, pady=(14, 2))
+        maps_head.pack(fill="x", padx=pad, pady=(10, 2))
         ttk.Label(maps_head, text="MAPS", style="Heading.TLabel").pack(side="left")
         self._all_maps_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
-            maps_head, text="All", variable=self._all_maps_var,
+            maps_head, text="All", variable=self._all_maps_var, style="Small.TCheckbutton",
             command=lambda: self._on_all_toggled("maps"),
         ).pack(side="right")
         self._maps_frame = ttk.Frame(body)
         self._maps_frame.pack(fill="x", padx=pad)
 
         cond_head = ttk.Frame(body)
-        cond_head.pack(fill="x", padx=pad, pady=(14, 2))
+        cond_head.pack(fill="x", padx=pad, pady=(10, 2))
         ttk.Label(cond_head, text="CONDITIONS", style="Heading.TLabel").pack(side="left")
         self._all_conds_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
-            cond_head, text="All", variable=self._all_conds_var,
+            cond_head, text="All", variable=self._all_conds_var, style="Small.TCheckbutton",
             command=lambda: self._on_all_toggled("conditions"),
         ).pack(side="right")
-        self._conds_scroll = ScrollFrame(body, bg=COLORS["bg"])
-        self._conds_scroll.pack(fill="x", padx=pad)
-        self._conds_scroll.canvas.configure(height=212)
-        self._conds_frame = self._conds_scroll.body
+        self._conds_frame = ttk.Frame(body)
+        self._conds_frame.pack(fill="x", padx=pad)
 
-        ttk.Label(body, text="REMEMBERED", style="Heading.TLabel").pack(anchor="w", padx=pad, pady=(14, 2))
+        ttk.Label(body, text="REMEMBERED", style="Heading.TLabel").pack(anchor="w", padx=pad, pady=(10, 2))
+        remembered_row = ttk.Frame(body)
+        remembered_row.pack(fill="x", padx=pad)
         self._starred_only_var = tk.BooleanVar(value=self._filters.only_starred)
         ttk.Checkbutton(
-            body, text="Only starred ★", variable=self._starred_only_var,
+            remembered_row, text="Only starred ★", variable=self._starred_only_var,
             command=self._on_filter_widget_changed,
-        ).pack(anchor="w", padx=pad)
+        ).pack(side="left", padx=(0, 14))
         self._has_note_var = tk.BooleanVar(value=self._filters.has_note)
         ttk.Checkbutton(
-            body, text="Has note ✎", variable=self._has_note_var,
+            remembered_row, text="Has note ✎", variable=self._has_note_var,
             command=self._on_filter_widget_changed,
-        ).pack(anchor="w", padx=pad)
+        ).pack(side="left")
 
         ttk.Button(body, text="Reset filters", command=self._reset_filters).pack(
-            fill="x", padx=pad, pady=(16, 12)
+            fill="x", padx=pad, pady=(12, 10)
         )
 
     def _build_notebook(self) -> None:
@@ -577,13 +609,17 @@ class App(tk.Tk):
         for child in parent.winfo_children():
             child.destroy()
         variables: dict[str, tk.BooleanVar] = {}
-        for name in names:
+        rows = max((len(names) + 1) // 2, 1)
+        for index, name in enumerate(names):
+            row, column = index % rows, index // rows
             var = tk.BooleanVar(value=True)
             ttk.Checkbutton(
-                parent, text=name, variable=var,
+                parent, text=name, variable=var, style="Small.TCheckbutton",
                 command=lambda: self._on_choice_toggled(which),
-            ).pack(anchor="w")
+            ).grid(row=row, column=column, sticky="w", padx=(0, 6))
             variables[name] = var
+        for column in (0, 1):
+            parent.columnconfigure(column, weight=1, uniform="choices")
         return variables
 
     def _choice_names(self, which: str) -> list[str]:
@@ -1005,16 +1041,22 @@ class App(tk.Tk):
             )
         return "Loading map conditions…"
 
-    def _next_line_text(self, occurrence: core.Occurrence, now: datetime) -> str:
+    def _next_line_text(
+        self, occurrence: core.Occurrence, now: datetime, within_window: bool = True
+    ) -> str:
         local_start = core.to_local(occurrence.start)
         day = ""
         if local_start.date() != core.to_local(now).date():
             day = core.format_day_label(local_start.date()) + " "
-        return (
+        text = (
             f"Next: {occurrence.condition_name} · {day}"
             f"{core.format_time_range(occurrence.start, occurrence.end)}"
             f" · {core.countdown_text(occurrence, now)}"
         )
+        if not within_window:
+            label = core.WINDOW_LABELS.get(self._filters.window, self._filters.window)
+            text += f" — outside the “{label}” window"
+        return text
 
     def _render_live(self) -> None:
         body = self._live_body
@@ -1029,6 +1071,18 @@ class App(tk.Tk):
                 body, f"No conditions for {region_label} in the current API window."
             )
             return
+        if self._filters.maps is not None and not self._filters.maps:
+            self._empty_message(
+                body, "No maps selected — tick at least one map under MAPS in the sidebar."
+            )
+            return
+        if self._filters.conditions is not None and not self._filters.conditions:
+            self._empty_message(
+                body,
+                "No conditions selected — tick at least one condition under CONDITIONS "
+                "in the sidebar.",
+            )
+            return
         now = self._now()
         base_filters = dataclasses.replace(self._filters, window="all")
         matching = core.apply_filters(
@@ -1041,7 +1095,9 @@ class App(tk.Tk):
             selected = set(self._filters.maps)
             shown_maps = [name for name in feed_maps if name in selected]
         if not shown_maps:
-            self._empty_message(body, "No maps selected — tick a map in the sidebar filters.")
+            self._empty_message(
+                body, "None of the selected maps appear in the current API window."
+            )
             return
 
         by_map: dict[str, list[core.Occurrence]] = defaultdict(list)
@@ -1053,7 +1109,7 @@ class App(tk.Tk):
         ttk.Label(header, text="LIVE NOW & NEXT UP", style="Heading.TLabel").pack(side="left")
         ttk.Label(
             header,
-            text="one row per map · the time-window filter does not hide live items here",
+            text="one row per map · live cards ignore the time window; “Next” respects it",
             style="Muted.TLabel",
         ).pack(side="left", padx=(10, 0))
 
@@ -1091,7 +1147,8 @@ class App(tk.Tk):
             ).pack(anchor="w", pady=(2, 0))
 
         if next_occ is not None:
-            next_var = tk.StringVar(value=self._next_line_text(next_occ, now))
+            within = core.matches_window(next_occ, self._filters.window, now)
+            next_var = tk.StringVar(value=self._next_line_text(next_occ, now, within))
             ttk.Label(content, textvariable=next_var, style="Muted.TLabel").pack(
                 anchor="w", pady=(6, 0)
             )
@@ -1099,7 +1156,9 @@ class App(tk.Tk):
             def update_next(
                 var: tk.StringVar = next_var, occ: core.Occurrence = next_occ
             ) -> None:
-                var.set(self._next_line_text(occ, self._now()))
+                moment = self._now()
+                inside = core.matches_window(occ, self._filters.window, moment)
+                var.set(self._next_line_text(occ, moment, inside))
 
             self._tick_updaters["live"].append(update_next)
         else:
@@ -1174,20 +1233,28 @@ class App(tk.Tk):
             self._occurrences, self._filters, now, self._favorites, self._notes
         )
         if not filtered:
-            self._empty_message(
-                body,
-                "Nothing matches the current filters.\n"
-                "Try a wider time window (All upcoming shows the full API window) "
-                "or press “Reset filters”.",
+            explanation = core.explain_empty(
+                self._occurrences, self._filters, now, self._favorites, self._notes
             )
+            self._render_empty_schedule(body, explanation)
             return
 
         slots = core.group_slots(filtered)
         header = ttk.Frame(body, padding=(10, 8, 10, 0))
         header.pack(fill="x")
+        count = len(filtered)
         ttk.Label(
-            header, text=f"{len(filtered)} matching occurrences", style="Heading.TLabel"
-        ).pack(side="left")
+            header,
+            text=f"{count} matching occurrence{'' if count == 1 else 's'}",
+            style="Heading.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            header,
+            text=core.describe_filters(
+                self._filters, len(self._map_names), len(self._cond_names)
+            ),
+            style="Muted.TLabel",
+        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
 
         for day, day_slots in core.group_days(slots):
             day_frame = ttk.Frame(body, padding=(10, 14, 10, 2))
@@ -1197,6 +1264,31 @@ class App(tk.Tk):
             ).pack(side="left")
             for slot in day_slots:
                 self._render_slot(body, slot, now)
+
+    def _render_empty_schedule(
+        self, body: tk.Misc, explanation: core.EmptyExplanation
+    ) -> None:
+        frame = ttk.Frame(body, padding=(16, 20, 16, 12))
+        frame.pack(anchor="w", fill="x")
+        ttk.Label(
+            frame, text=explanation.text, style="Empty.TLabel", justify="left"
+        ).pack(anchor="w")
+        ttk.Label(
+            frame,
+            text=core.describe_filters(
+                self._filters, len(self._map_names), len(self._cond_names)
+            ),
+            style="Muted.TLabel",
+            justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+        if explanation.suggest_all_upcoming:
+            ttk.Button(
+                frame, text="Show all upcoming", command=self._show_all_upcoming
+            ).pack(anchor="w", pady=(10, 0))
+
+    def _show_all_upcoming(self) -> None:
+        self._window_var.set("upcoming")
+        self._on_filter_widget_changed()
 
     def _render_slot(self, parent: tk.Misc, slot: core.Slot, now: datetime) -> None:
         status = slot.status(now)
