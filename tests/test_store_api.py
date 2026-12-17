@@ -37,10 +37,11 @@ class StoreTests(unittest.TestCase):
         state = store.default_state()
         self.assertIsNone(state["region"])
         self.assertEqual(state["favorites"], [])
+        self.assertEqual(state["favorite_regions"], {})
         self.assertEqual(state["notes"], {})
         self.assertEqual(state["trial_links"], {})
         self.assertEqual(state["trial_points"], {})
-        self.assertEqual(store.STATE_VERSION, 3)
+        self.assertEqual(store.STATE_VERSION, 4)
         self.assertEqual(state["filters"], core.Filters().to_dict())
 
         key_a = "Buried City::Bird City::2026-12-16T04:00:00Z"
@@ -64,6 +65,40 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(cleaned["filters"]["kind"], "major")
         self.assertEqual(cleaned["filters"]["window"], "all")
         self.assertEqual(store.sanitize_state("garbage"), store.default_state())
+
+    def test_sanitize_favorite_regions(self):
+        key_a = "Buried City::Bird City::2026-12-16T04:00:00Z"
+        key_b = "Pendola Pass::Snowblind::2026-12-16T05:00:00Z"
+        key_c = "Pendola Pass::Ceasefire::2026-12-16T06:00:00Z"
+        orphan = "Pendola Pass::Night Raid::2026-12-16T07:00:00Z"
+        cleaned = store.sanitize_state(
+            {
+                "favorites": [key_a, key_b, key_c],
+                "favorite_regions": {
+                    key_a: "europe",
+                    key_b: "mars",
+                    key_c: 5,
+                    orphan: "europe",
+                    "Legacy::Pair": "europe",
+                    7: "europe",
+                },
+            }
+        )
+        self.assertEqual(cleaned["favorite_regions"], {key_a: "europe"})
+        # entries are only kept for keys that survived in "favorites"
+        self.assertEqual(
+            store.sanitize_state({"favorite_regions": {key_a: "europe"}})[
+                "favorite_regions"
+            ],
+            {},
+        )
+        self.assertEqual(
+            store.sanitize_state(
+                {"favorites": [key_a], "favorite_regions": ["europe"]}
+            )["favorite_regions"],
+            {},
+        )
+
 
     def test_sanitize_trial_links(self):
         key_a = "Buried City::Bird City::2026-12-16T04:00:00Z"
@@ -145,6 +180,7 @@ class StoreTests(unittest.TestCase):
         state["region"] = "europe"
         key = "Pendola Pass::Snowblind::2026-12-16T05:00:00Z"
         state["favorites"] = [key]
+        state["favorite_regions"] = {key: "europe"}
         state["notes"] = {key: "bring a rifle"}
         state["trial_links"] = {
             "weekly-trial:hair:337:388774158": {
@@ -168,6 +204,7 @@ class StoreTests(unittest.TestCase):
         state = {
             "region": "brazil",
             "favorites": [key],
+            "favorite_regions": {key: "brazil"},
             "notes": {key: "n"},
             "trial_points": {"weekly-trial:x:1:2": 1500},
             "filters": {"window": "live"},
@@ -176,6 +213,7 @@ class StoreTests(unittest.TestCase):
         loaded = store.import_state(path)
         self.assertEqual(loaded["region"], "brazil")
         self.assertEqual(loaded["favorites"], [key])
+        self.assertEqual(loaded["favorite_regions"], {key: "brazil"})
         self.assertEqual(loaded["notes"], {key: "n"})
         self.assertEqual(loaded["trial_points"], {"weekly-trial:x:1:2": 1500})
         self.assertEqual(loaded["filters"]["window"], "live")

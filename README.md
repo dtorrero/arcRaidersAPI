@@ -25,14 +25,19 @@ to each trial (and seeing the trials on each event card).
   “1 occurrence matches your other filters but falls outside the ‘Next 6 h’
   time window” with a *Show all upcoming* button).
 - **Saved ★ tab** — every saved day/time slot (map + condition + start time)
-  with its date range and live/upcoming/ended status (or “no longer in the
-  current API window”), its note, and **Export / Import JSON** backup +
-  *Clear all*.
+  with its date range, live/upcoming/ended status and the region it was saved
+  for (e.g. `… · Europe`, shown whether or not that region is the selected
+  one; legacy slots without a recorded region and no longer in any feed show
+  “no longer in the current API window”), its note, and **Export / Import
+  JSON** backup + *Clear all*.
 - **Trials ⚑ tab** — this week’s 5 ARC Raiders weekly trials (plus upcoming
   weeks via a week selector) with thumbnail, type, multiplier, goals, optional
   map hint, `Guide ↗` link and `Add event…`. Each trial lists its planned
-  events (map · condition · day/time with live/countdown status and a ✕ to
-  unlink).
+  events (map · condition · day/time with live/countdown status, region label
+  and a ✕ to unlink); to keep the cards compact only events that are running
+  right now are shown by default — highlighted with a green `LIVE` badge and
+  live-green bold text — and each card has `▸ Show upcoming (N)` and `▸ Show
+  past (N)` toggle buttons (`▾ Hide … (N)` when open) for the rest.
 - **Event ↔ trial planning (both ways)** — every Schedule / Live now card has
   a `⚑ Trial…` button to tick which weekly trials that slot is planned for,
   and shows attached trials as chips (`⚑ Damage ARC using Hairpin` +
@@ -63,10 +68,14 @@ to each trial (and seeing the trials on each event card).
   note dialog title shows the slot’s day and time range.
 - **Region selector** — auto-detected from your system timezone, switchable
   between `Europe`, `North America`, `Brazil`, `East Asia`, `Oceania`.
-- **Freshness** — background fetch (UI never blocks), auto-refresh every 60 s
-  (matching upstream `cache-control: max-age=60`), manual `⟳ Refresh`,
-  status line with last update time, error banner that keeps the last good
-  data, and a footer showing how far ahead the feed currently reaches.
+- **Freshness** — background fetch (UI never blocks), auto-refresh when the
+  hour rolls over (conditions rotate on the hour; the fetch fires a few
+  seconds past the UTC boundary to sidestep the upstream `cache-control:
+  max-age=60`), a 60 s retry if a fetch fails, manual `⟳ Refresh` / `F5`,
+  status line with last update time and the next auto-refresh time, error
+  banner that keeps the last good data, and a footer showing how far ahead
+  the feed currently reaches. Re-renders (auto-refresh, filter changes, tab
+  switches) keep each tab’s scroll position.
 
 | Schedule | Saved |
 |---|---|
@@ -239,15 +248,29 @@ points and goals reached for the week. Drawing the score needs Pillow and the
 cached artwork; without them the tab falls back to text-only cards.
 
 **Planning**: in the Trials tab click **Add event…** on a trial to tick any
-upcoming/live map · condition · day/time slot of the current schedule window;
-the picker has a search box and a **Select all shown (N)** checkbox that ticks
-every row currently listed — e.g. search “matriarch”, tick it and all matching
-slots are attached at once (rows hidden by the search keep their state). On
-any Schedule/Live card click **⚑ Trial…** to tick which trials that slot is
-for. Chips on the cards and the event rows on the trials show the links both
-ways. When attached events have ended (or left the API window) the Trials tab
-offers a **Clear ended events (N)** button that removes those stale links from
-all trials after a confirmation. Links are stored in `state.json` as
+upcoming/live map · condition · day/time slot. The picker has a **region
+checkbox per region** (only the currently selected region is ticked when it
+opens, tick more regions to list their events too) so events from several
+regions can be attached to the same trial at once; each region's rows are
+grouped under its own header. The picker also has a search box and a **Select
+all shown (N)** checkbox that ticks every row currently listed — e.g. search
+“matriarch”, tick it and all matching slots are attached at once (rows hidden
+by the search or by an unticked region keep their state, so unticking a
+region does not unlink its events). On any Schedule/Live card click **⚑
+Trial…** to tick which trials that slot is for. Chips on the cards and the
+event rows on the trials show the links both ways, and trial event rows are
+labelled with their region (e.g. `… · Europe`); an event that is currently
+running is highlighted in the trial's list with a green `LIVE` badge and
+live-green bold text (it appears/disappears on the tick as the event starts and
+ends, for any region). Each trial card shows only its running events by default
+and collapses the rest behind per-card `▸ Show upcoming (N)` and `▸ Show past
+(N)` buttons (`▾ Hide … (N)` when expanded; past also holds links that left the
+feed), keeping the expanded/collapsed state while the app is open. When
+attached events have
+ended (or left the API window of their region) the Trials tab offers a **Clear
+ended events (N)** button that removes those stale links from all trials after
+a confirmation; upcoming events of other regions are kept. Links are stored in
+`state.json` as
 `"trial_links": { "<trial id>": { "name": …, "image_url": …, "events": [ "<Map>::<Condition>::<start UTC>", … ] } }`
 (the name/image snapshot keeps older-week plans readable after the trial leaves
 the feed; those appear under “PLANNED FROM EARLIER WEEKS”).
@@ -274,10 +297,14 @@ region.
 
 Stars/notes are keyed per element by `"<Map>::<Condition>::<start UTC>"`
 (e.g. `Pendola Pass::Ceasefire::2026-12-16T13:00:00Z`), so each day/time slot
-keeps its own star and note. Saved slots that have left the rolling API
-window stay in the file and are shown in the Saved tab as “no longer in the
-current API window” until you remove them. Older pair-level keys from the
-first version (`"<Map>::<Condition>"`) are dropped on load.
+keeps its own star and note. `"favorite_regions"` records the region each
+saved slot was starred in, so the Saved tab can still label it (e.g. `…
+· Europe`) after you switch regions; slots that have left every region's
+rolling API window stay in the file and are shown as “no longer in the
+current API window” until you remove them. Older state files have no
+`"favorite_regions"`: for those, the region is inferred from the current feed
+while the slot is still in it. Older pair-level keys from the first version
+(`"<Map>::<Condition>"`) are dropped on load.
 
 Weekly-trial data lives in the same file: `"trial_links"` maps a trial id to
 its name/image snapshot and the planned occurrence keys, and `"trial_points"`
@@ -328,7 +355,8 @@ python3 -m unittest discover -s tests -t . -v
 - The visible future is limited by the API (~41 hourly slots per region per
   fetch); the app shows everything the feed contains.
 - Saved slots from earlier days remain listed in the Saved tab (marked “no
-  longer in the current API window”) until removed; they are not pruned
+  longer in the current API window”, or with their region when they were
+  saved for a different region) until removed; they are not pruned
   automatically.
 - Icons are not rendered (SVG); see above.
 - Weekly-trial data and images come from MetaForge (community-maintained,

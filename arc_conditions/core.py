@@ -193,6 +193,11 @@ def normalize(payload: Mapping[str, Any], region: str) -> list[Occurrence]:
     return result
 
 
+def normalize_by_region(payload: Mapping[str, Any]) -> dict[str, list[Occurrence]]:
+    """Flatten the payload for every known region (regions without a window are empty)."""
+    return {region: normalize(payload, region) for region in REGIONS}
+
+
 def available_maps(occurrences: Iterable[Occurrence]) -> list[str]:
     names = {occ.map_name for occ in occurrences}
     return sorted(names, key=lambda name: (map_rank(name), name.casefold()))
@@ -551,6 +556,16 @@ def group_slots(occurrences: Iterable[Occurrence]) -> list[Slot]:
 
 def to_local(dt: datetime, tz: Any = None) -> datetime:
     return dt.astimezone(tz) if tz is not None else dt.astimezone()
+
+
+def next_hour_boundary(moment: datetime) -> datetime:
+    """Return the next top-of-hour boundary strictly after ``moment``.
+
+    Map conditions rotate on the (UTC) hour, so the viewer aligns its automatic
+    refresh with this boundary instead of polling on a fixed interval.  The
+    returned datetime keeps ``moment``'s tzinfo.
+    """
+    return moment.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
 
 
 def group_days(slots: Iterable[Slot], tz: Any = None) -> list[tuple[date, list[Slot]]]:

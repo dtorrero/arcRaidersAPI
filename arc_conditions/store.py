@@ -13,7 +13,7 @@ from .core import REGIONS, Filters, is_occurrence_key
 
 APP_DIR_NAME = "arcraiders-map-conditions"
 STATE_FILENAME = "state.json"
-STATE_VERSION = 3
+STATE_VERSION = 4
 
 
 class StateError(RuntimeError):
@@ -25,6 +25,7 @@ def default_state() -> dict[str, Any]:
         "version": STATE_VERSION,
         "region": None,
         "favorites": [],
+        "favorite_regions": {},
         "notes": {},
         "trial_links": {},
         "trial_points": {},
@@ -132,6 +133,19 @@ def sanitize_state(raw: Any) -> dict[str, Any]:
             if isinstance(item, str) and is_occurrence_key(item) and item not in cleaned:
                 cleaned.append(item)
         state["favorites"] = cleaned
+    favorite_regions = raw.get("favorite_regions")
+    if isinstance(favorite_regions, Mapping):
+        allowed = set(state["favorites"])
+        clean_regions: dict[str, str] = {}
+        for key, value in favorite_regions.items():
+            if (
+                isinstance(key, str)
+                and key in allowed
+                and isinstance(value, str)
+                and value in REGIONS
+            ):
+                clean_regions[key] = value
+        state["favorite_regions"] = clean_regions
     notes = raw.get("notes")
     if isinstance(notes, Mapping):
         clean_notes: dict[str, str] = {}

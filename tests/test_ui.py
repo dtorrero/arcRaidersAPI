@@ -71,13 +71,18 @@ class UiTests(unittest.TestCase):
             return (self.moment + delta).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
         def entry(
-            kind: str, condition: str, map_name: str, start: timedelta, end: timedelta
+            kind: str,
+            condition: str,
+            map_name: str,
+            start: timedelta,
+            end: timedelta,
+            region: str = "europe",
         ) -> dict:
             return {
                 "type": kind,
                 "conditionName": condition,
                 "mapDisplayName": map_name,
-                "regions": {"europe": {"start": iso(start), "end": iso(end)}},
+                "regions": {region: {"start": iso(start), "end": iso(end)}},
             }
 
         minutes = timedelta(minutes=20)
@@ -90,6 +95,13 @@ class UiTests(unittest.TestCase):
                 entry("major", "Ceasefire", "Pendola Pass", 11 * hours, 12 * hours),
                 entry("major", "Night Raid", "Stella Montis", -2 * hours, -hours),
                 entry("major", "Night Raid", "Stella Montis", 9 * hours, 10 * hours),
+                # North America has its own windows, so region switches have data
+                entry(
+                    "minor", "Bird City", "Buried City", 3 * hours, 4 * hours, "north-america"
+                ),
+                entry(
+                    "major", "Snowblind", "Stella Montis", -minutes, 2 * minutes, "north-america"
+                ),
             ]
         }
 
@@ -998,6 +1010,631 @@ class UiTests(unittest.TestCase):
         self.app.update()
         live_texts = " ".join(self._texts(self.app._live_body))
         self.assertNotIn("outside the", live_texts)
+
+    # ------------------------------------------- auto-refresh and scroll memory
+
+    def test_auto_refresh_is_scheduled_for_the_next_hour(self):
+        moment = datetime(2026, 12, 16, 13, 37, 12, tzinfo=UTC)
+        with mock.patch.object(self.app, "_now", return_value=moment):
+            self.app._on_fetch_done(self.payload, None, self.trials_payload, None)
+        self.assertEqual(
+            self.app._refresh_at,
+            datetime(2026, 12, 16, 14, 0, 5, tzinfo=UTC),
+        )
+        self.assertRegex(self.app._status_var.get(), r"auto-refresh \d\d:\d\d")
+
+    def test_failed_refresh_retries_before_the_next_hour(self):
+        moment = datetime(2026, 12, 16, 13, 37, 12, tzinfo=UTC)
+        with mock.patch.object(self.app, "_now", return_value=moment):
+            self.app._on_fetch_done(None, "network down", None, None)
+        self.assertEqual(
+            self.app._refresh_at,
+            datetime(2026, 12, 16, 13, 38, 12, tzinfo=UTC),
+        )
+        self.assertIn("retrying", self.app._status_var.get())
+
+    def test_tick_refreshes_only_at_the_hour_boundary(self):
+        self.app._refresh_at = datetime(2026, 12, 16, 14, 0, 5, tzinfo=UTC)
+        with mock.patch.object(self.app, "refresh") as refresh, mock.patch.object(
+            self.app, "_schedule_tick"
+        ):
+            with mock.patch.object(
+                self.app,
+                "_now",
+                return_value=datetime(2026, 12, 16, 13, 59, 59, tzinfo=UTC),
+            ):
+                self.app._tick()
+            refresh.assert_not_called()
+            with mock.patch.object(
+                self.app,
+                "_now",
+                return_value=datetime(2026, 12, 16, 14, 0, 6, tzinfo=UTC),
+            ):
+                self.app._tick()
+            refresh.assert_called_once_with(force=True)
+
+    def test_scroll_frame_keeps_offset_across_rebuild(self):
+        window = tk.Toplevel(self.app)
+        self.addCleanup(window.destroy)
+        window.geometry("420x220+40+40")
+        frame = ui.ScrollFrame(window, bg=ui.COLORS["bg"])
+        frame.pack(fill="both", expand=True)
+
+        def fill() -> None:
+            for index in range(80):
+                ttk.Label(frame.body, text=f"row {index}").pack(anchor="w")
+
+        fill()
+        window.update()
+        frame.canvas.yview_moveto(0.5)
+        window.update()
+        offset = frame.scroll_offset()
+        self.assertGreater(offset, 0)
+
+        for child in frame.body.winfo_children():
+            child.destroy()
+        fill()
+        frame.restore_offset(offset)
+        window.update()
+        self.assertAlmostEqual(frame.scroll_offset(), offset, delta=1)
+
+    def _make_tall_payload(self) -> dict:
+        def iso(delta: timedelta) -> str:
+            return (self.moment + delta).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+        map_names = [
+            "Spaceport",
+            "Blue Gate",
+            "Buried City",
+            "Pendola Pass",
+            "Stella Montis",
+            "Dam Battlegrounds",
+        ]
+        condition_names = [
+            "Snowblind",
+            "Ceasefire",
+            "Night Raid",
+            "Bird City",
+            "Lush Meadows",
+        ]
+        conditions = []
+        for hour in range(1, 7):
+            for index, map_name in enumerate(map_names):
+                conditions.append(
+                    {
+                        "type": "major" if index % 2 else "minor",
+                        "conditionName": condition_names[
+                            (hour + index) % len(condition_names)
+                        ],
+                        "mapDisplayName": map_name,
+                        "regions": {
+                            "europe": {
+                                "start": iso(timedelta(hours=hour)),
+                                "end": iso(timedelta(hours=hour, minutes=59)),
+                            }
+                        },
+                    }
+                )
+        return {"conditions": conditions}
+
+    def test_refresh_keeps_schedule_scroll_position(self):
+        payload = self._make_tall_payload()
+        self.app.geometry("1020x640")
+        self.app.update()
+        self.app._notebook.select(1)
+        self.app.update()
+        self.app._on_fetch_done(payload, None, self.trials_payload, None)
+        self.app.update()
+        self.app.update_idletasks()
+        scroll = self.app._schedule_scroll
+        scroll.canvas.yview_moveto(0.5)
+        self.app.update()
+        before = scroll.scroll_offset()
+        self.assertGreater(before, 0)
+
+        self.app._on_fetch_done(payload, None, self.trials_payload, None)
+        self.app.update()
+        self.app.update_idletasks()
+        self.assertAlmostEqual(scroll.scroll_offset(), before, delta=2)
+
+    # --------------------------------------------------- saved slots and regions
+
+    def _select_region(self, region: str) -> None:
+        self.app._region_var.set(core.REGION_LABELS[region])
+        self.app._on_region_selected()
+        self.app.update()
+
+    def _other_region(self) -> str:
+        return "north-america" if self.app._region != "north-america" else "europe"
+
+    def test_saved_slot_records_its_region_and_persists(self):
+        occurrence = next(
+            occ for occ in self.app._occurrences if occ.condition_name == "Ceasefire"
+        )
+        region = self.app._region
+        self.app.toggle_favorite(occurrence.key)
+        self.app.update()
+        self.assertEqual(self.app._favorite_regions, {occurrence.key: region})
+        self.assertEqual(self.app._state["favorite_regions"], {occurrence.key: region})
+
+        reloaded = ui.App(
+            fetcher=lambda **kwargs: self.payload,
+            trials_fetcher=lambda **kwargs: self.trials_payload,
+            autostart=False,
+        )
+        self.addCleanup(reloaded.destroy)
+        self.assertEqual(reloaded._favorites, {occurrence.key})
+        self.assertEqual(reloaded._favorite_regions, {occurrence.key: region})
+
+        self.app.toggle_favorite(occurrence.key)
+        self.app.update()
+        self.assertEqual(self.app._favorite_regions, {})
+        self.assertEqual(self.app._state["favorite_regions"], {})
+
+    def test_saved_slot_from_another_region_shows_its_region(self):
+        occurrence = next(
+            occ for occ in self.app._occurrences if occ.condition_name == "Ceasefire"
+        )
+        origin = self.app._region
+        label = core.REGION_LABELS[origin]
+        self.app.toggle_favorite(occurrence.key)
+        self.app.update()
+
+        self._select_region(self._other_region())
+        self.app._notebook.select(2)
+        self.app.update()
+        saved = " ".join(self._texts(self.app._saved_body))
+        self.assertIn("Ceasefire", saved)
+        self.assertIn(label, saved)
+        self.assertNotIn("no longer in the current API window", saved)
+
+        self._select_region(origin)
+        self.app.update()
+        saved = " ".join(self._texts(self.app._saved_body))
+        self.assertIn(core.format_time_range(occurrence.start, occurrence.end), saved)
+        self.assertIn(label, saved)
+
+    def test_legacy_saved_slot_infers_its_region_from_the_feed(self):
+        occurrence = next(
+            occ for occ in self.app._occurrences if occ.condition_name == "Ceasefire"
+        )
+        label = core.REGION_LABELS[self.app._region]
+        # An older version saved only the key, with no region recorded.
+        self.app._favorites.add(occurrence.key)
+        self.app._favorite_regions.pop(occurrence.key, None)
+        self.app._state["favorites"] = sorted(self.app._favorites)
+        self.app._state["favorite_regions"] = {}
+
+        self._select_region(self._other_region())
+        self.app._notebook.select(2)
+        self.app.update()
+        saved = " ".join(self._texts(self.app._saved_body))
+        self.assertIn("Ceasefire", saved)
+        self.assertIn(label, saved)
+        self.assertNotIn("no longer in the current API window", saved)
+
+    def test_saved_slot_expired_in_another_region_still_shows_its_region(self):
+        now = self.app._now()
+        origin = self.app._region
+        label = core.REGION_LABELS[origin]
+        gone = core.Occurrence(
+            "Pendola Pass",
+            "Night Raid",
+            "major",
+            origin,
+            now - timedelta(hours=30),
+            now - timedelta(hours=29),
+        )
+        self.app.toggle_favorite(gone.key)
+        self.app.update()
+
+        self._select_region(self._other_region())
+        self.app._notebook.select(2)
+        self.app.update()
+        saved = " ".join(self._texts(self.app._saved_body))
+        self.assertIn("Pendola Pass", saved)
+        self.assertIn("local", saved)
+        self.assertIn(label, saved)
+        self.assertNotIn("no longer in the current API window", saved)
+
+    def test_saved_slot_gone_from_its_region_shows_its_region(self):
+        now = self.app._now()
+        label = core.REGION_LABELS[self.app._region]
+        gone = core.Occurrence(
+            "Pendola Pass",
+            "Night Raid",
+            "major",
+            self.app._region,
+            now - timedelta(hours=30),
+            now - timedelta(hours=29),
+        )
+        self.app.toggle_favorite(gone.key)
+        self.app.update()
+        self.app._notebook.select(2)
+        self.app.update()
+        saved = " ".join(self._texts(self.app._saved_body))
+        self.assertIn("local", saved)
+        self.assertIn(label, saved)
+        self.assertNotIn("no longer in the current API window", saved)
+
+    def test_legacy_saved_slot_without_region_or_feed_keeps_the_old_message(self):
+        # A slot saved by an older version: no recorded region and not in any feed.
+        key = core.occurrence_key(
+            "Pendola Pass", "Night Raid", self.app._now() - timedelta(hours=30)
+        )
+        self.app._favorites.add(key)
+        self.app._favorite_regions.pop(key, None)
+        self.app._state["favorites"] = sorted(self.app._favorites)
+        self.app._state["favorite_regions"] = {}
+        self.app._notebook.select(2)
+        self.app.update()
+        saved = " ".join(self._texts(self.app._saved_body))
+        self.assertIn("Pendola Pass", saved)
+        self.assertIn("no longer in the current API window", saved)
+        self.assertNotIn(core.REGION_LABELS[self.app._region], saved)
+
+    def test_clear_saved_clears_favorite_regions(self):
+        occurrence = next(occ for occ in self.app._occurrences)
+        self.app.toggle_favorite(occurrence.key)
+        with mock.patch.object(ui.messagebox, "askyesno", return_value=True):
+            self.app._clear_saved()
+        self.assertEqual(self.app._favorites, set())
+        self.assertEqual(self.app._favorite_regions, {})
+        self.assertEqual(self.app._state["favorite_regions"], {})
+
+    # ------------------------------------------------- multi-region trial events
+
+    def _upcoming_current(self, condition: str | None = None) -> core.Occurrence:
+        now = self.app._now()
+        return next(
+            occ
+            for occ in self.app._occurrences
+            if occ.end > now and (condition is None or occ.condition_name == condition)
+        )
+
+    def _upcoming_other_region(self) -> core.Occurrence:
+        now = self.app._now()
+        return next(
+            occ
+            for occ in self.app._region_occurrences.get(self._other_region(), [])
+            if occ.end > now
+        )
+
+    def _hairpin_trial(self) -> core.Trial:
+        return next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
+
+    def test_trial_event_picker_has_a_checkbox_per_region(self):
+        trial = self._hairpin_trial()
+        now = self.app._now()
+        self.app._notebook.select(3)
+        self.app.update()
+        self.app.open_trial_event_picker(trial)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        self.assertEqual(set(dialog._group_vars), set(core.REGIONS))
+        self.assertTrue(dialog._group_vars[self.app._region].get())
+        for region in core.REGIONS:
+            if region != self.app._region:
+                self.assertFalse(dialog._group_vars[region].get())
+        self.assertEqual(
+            dialog._visible_keys,
+            [occ.key for occ in self.app._occurrences if occ.end > now],
+        )
+        dialog._cancel()
+        self.app.update()
+
+    def test_trial_event_picker_attaches_events_from_multiple_regions(self):
+        trial = self._hairpin_trial()
+        europe = self._upcoming_current("Ceasefire")
+        north_america = self._upcoming_other_region()
+        self.app._notebook.select(3)
+        self.app.update()
+        self.app.open_trial_event_picker(trial)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        self.assertNotIn(north_america.key, dialog._visible_keys)
+        self.assertIn(north_america.key, dialog._vars)
+
+        dialog._group_vars[self._other_region()].set(True)
+        dialog._on_group_toggled()
+        self.assertIn(north_america.key, dialog._visible_keys)
+        dialog._vars[europe.key].set(True)
+        dialog._vars[north_america.key].set(True)
+        dialog._apply()
+        self.app.update()
+        self.assertEqual(
+            core.trial_events(self.app._trial_links, trial.id),
+            core.sort_occurrence_keys([europe.key, north_america.key]),
+        )
+        trials_text = " ".join(self._texts(self.app._trials_body))
+        # The running event is shown by default; the upcoming one is collapsed.
+        self.assertIn(core.REGION_LABELS[self._other_region()], trials_text)
+        self.assertIn("Show upcoming event (1)", trials_text)
+        self.assertNotIn("Ceasefire", trials_text)
+        self.app.toggle_trial_event_group(trial.id, "upcoming")
+        self.app.update()
+        trials_text = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Ceasefire", trials_text)
+        self.assertIn(core.REGION_LABELS[self.app._region], trials_text)
+
+    def test_trial_event_picker_keeps_links_from_hidden_regions(self):
+        trial = self._hairpin_trial()
+        current = self._upcoming_current("Ceasefire")
+        other = self._upcoming_other_region()
+        links = core.link_trial_event({}, trial, current.key)
+        links = core.link_trial_event(links, trial, other.key)
+        self.app._save_trial_links(links)
+        self.app.update()
+        self.app._notebook.select(3)
+        self.app.update()
+        self.app.open_trial_event_picker(trial)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        other_region = self._other_region()
+        self.assertFalse(dialog._group_vars[other_region].get())
+        self.assertTrue(dialog._vars[other.key].get())
+        self.assertNotIn(other.key, dialog._visible_keys)
+
+        dialog._vars[current.key].set(False)
+        dialog._apply()
+        self.app.update()
+        self.assertEqual(
+            core.trial_events(self.app._trial_links, trial.id), [other.key]
+        )
+
+    def test_clear_ended_events_keeps_other_region_events(self):
+        trial = self._hairpin_trial()
+        now = self.app._now()
+        other = self._upcoming_other_region()
+        ended = next(occ for occ in self.app._occurrences if occ.end <= now)
+        links = core.link_trial_event({}, trial, other.key)
+        links = core.link_trial_event(links, trial, ended.key)
+        self.app._save_trial_links(links)
+        self.app._notebook.select(3)
+        self.app.update()
+        trials_text = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Clear ended events (1)", trials_text)
+        self.assertIn(core.REGION_LABELS[self._other_region()], trials_text)
+        removed = self.app.clear_ended_trial_events(confirm=False)
+        self.assertEqual(removed, 1)
+        self.assertEqual(
+            core.trial_events(self.app._trial_links, trial.id), [other.key]
+        )
+
+    # ------------------------------------------------- running trial events
+
+    def _trial_labels(self) -> list[ttk.Label]:
+        return [
+            widget
+            for widget in self._descendants(self.app._trials_body)
+            if isinstance(widget, ttk.Label)
+        ]
+
+    def test_trial_events_running_now_are_highlighted(self):
+        trial = self._hairpin_trial()
+        now = self.app._now()
+        live = next(occ for occ in self.app._occurrences if occ.status(now) == "live")
+        upcoming = self._upcoming_current("Snowblind")
+        ended = next(occ for occ in self.app._occurrences if occ.end <= now)
+        links: dict = {}
+        for occurrence in (live, upcoming, ended):
+            links = core.link_trial_event(links, trial, occurrence.key)
+        self.app._save_trial_links(links)
+        self.app._notebook.select(3)
+        self.app.update()
+
+        labels = self._trial_labels()
+        live_badges = [
+            label
+            for label in labels
+            if str(label.cget("style")) == "BadgeLive.TLabel"
+            and str(label.cget("text")) == "LIVE"
+        ]
+        self.assertEqual(len(live_badges), 1)
+        live_labels = [
+            label for label in labels if str(label.cget("style")) == "CardLive.TLabel"
+        ]
+        self.assertEqual(len(live_labels), 1)
+        live_text = str(live_labels[0].cget("text"))
+        self.assertIn(live.map_name, live_text)
+        self.assertIn("ends in", live_text)
+
+        # Upcoming and past rows start collapsed behind their toggle buttons.
+        texts = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Show upcoming event (1)", texts)
+        self.assertIn("Show past event (1)", texts)
+        self.assertNotIn(upcoming.map_name, texts)
+        self.assertNotIn(ended.map_name, texts)
+
+        self.app.toggle_trial_event_group(trial.id, "upcoming")
+        self.app.toggle_trial_event_group(trial.id, "past")
+        self.app.update()
+        by_text = {
+            str(label.cget("text")): str(label.cget("style"))
+            for label in self._trial_labels()
+        }
+        upcoming_text = next(
+            text for text in by_text if upcoming.map_name in text and "starts in" in text
+        )
+        self.assertEqual(by_text[upcoming_text], "Card.TLabel")
+        ended_text = next(
+            text for text in by_text if ended.map_name in text and "ended" in text
+        )
+        self.assertEqual(by_text[ended_text], "CardMuted.TLabel")
+
+    def test_trial_event_live_badge_for_other_region_event(self):
+        trial = self._hairpin_trial()
+        now = self.app._now()
+        other_region = self._other_region()
+        other_live = next(
+            occ
+            for occ in self.app._region_occurrences[other_region]
+            if occ.status(now) == "live"
+        )
+        self.app._save_trial_links(core.link_trial_event({}, trial, other_live.key))
+        self.app._notebook.select(3)
+        self.app.update()
+
+        labels = self._trial_labels()
+        live_badges = [
+            label
+            for label in labels
+            if str(label.cget("style")) == "BadgeLive.TLabel"
+            and str(label.cget("text")) == "LIVE"
+        ]
+        self.assertEqual(len(live_badges), 1)
+        live_labels = [
+            label for label in labels if str(label.cget("style")) == "CardLive.TLabel"
+        ]
+        self.assertEqual(len(live_labels), 1)
+        text = str(live_labels[0].cget("text"))
+        self.assertIn(core.REGION_LABELS[other_region], text)
+        self.assertIn("ends in", text)
+
+    def test_status_snapshot_covers_all_regions(self):
+        other_keys = {
+            occ.key
+            for region, occurrences in self.app._region_occurrences.items()
+            for occ in occurrences
+            if region != self.app._region
+        }
+        self.assertTrue(other_keys)
+        snapshot = self.app._snapshot_statuses()
+        self.assertEqual(set(snapshot), set(self.app._occurrence_index))
+        self.assertTrue(other_keys <= set(snapshot))
+
+    def test_trial_event_turns_live_on_tick(self):
+        trial = self._hairpin_trial()
+        upcoming = self._upcoming_current("Snowblind")
+        self.app._save_trial_links(core.link_trial_event({}, trial, upcoming.key))
+        self.app._notebook.select(3)
+        self.app.update()
+        self.assertFalse(
+            any(
+                str(label.cget("text")) == "LIVE"
+                for label in self._trial_labels()
+            )
+        )
+
+        later = upcoming.start + timedelta(minutes=5)
+        with mock.patch.object(self.app, "refresh"), mock.patch.object(
+            self.app, "_schedule_tick"
+        ), mock.patch.object(self.app, "_now", return_value=later):
+            self.app._tick()
+            self.app.update()
+        live_badges = [
+            label
+            for label in self._trial_labels()
+            if str(label.cget("style")) == "BadgeLive.TLabel"
+            and str(label.cget("text")) == "LIVE"
+        ]
+        self.assertEqual(len(live_badges), 1)
+
+    def test_trial_events_default_to_live_only_with_group_buttons(self):
+        trial = self._hairpin_trial()
+        now = self.app._now()
+        live = next(occ for occ in self.app._occurrences if occ.status(now) == "live")
+        upcoming = [
+            occ
+            for occ in self.app._occurrences
+            if occ.status(now) == "upcoming" and occ.condition_name == "Ceasefire"
+        ]
+        self.assertEqual(len(upcoming), 2)
+        ended = next(occ for occ in self.app._occurrences if occ.end <= now)
+        missing_key = "Spaceport::Snowblind::2026-12-16T01:00:00Z"
+        links: dict = {}
+        for occurrence_key in (
+            live.key,
+            upcoming[0].key,
+            upcoming[1].key,
+            ended.key,
+            missing_key,
+        ):
+            links = core.link_trial_event(links, trial, occurrence_key)
+        self.app._save_trial_links(links)
+        self.app._notebook.select(3)
+        self.app.update()
+
+        texts = " ".join(self._texts(self.app._trials_body))
+        self.assertIn(live.condition_name, texts)
+        self.assertNotIn("Ceasefire", texts)
+        self.assertNotIn(ended.condition_name, texts)
+        self.assertIn("Show upcoming events (2)", texts)
+        self.assertIn("Show past events (2)", texts)
+
+        show_upcoming = next(
+            button
+            for button in self._buttons(self.app._trials_body)
+            if button.cget("text") == "▸ Show upcoming events (2)"
+        )
+        show_upcoming.invoke()
+        self.app.update()
+        texts = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Hide upcoming events (2)", texts)
+        self.assertIn("Ceasefire", texts)
+        self.assertNotIn(ended.condition_name, texts)
+
+        show_past = next(
+            button
+            for button in self._buttons(self.app._trials_body)
+            if button.cget("text") == "▸ Show past events (2)"
+        )
+        show_past.invoke()
+        self.app.update()
+        texts = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Hide past events (2)", texts)
+        self.assertIn(ended.condition_name, texts)
+        self.assertIn("not in the current API window", texts)
+
+        hide_upcoming = next(
+            button
+            for button in self._buttons(self.app._trials_body)
+            if button.cget("text") == "▾ Hide upcoming events (2)"
+        )
+        hide_upcoming.invoke()
+        self.app.update()
+        texts = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Show upcoming events (2)", texts)
+        self.assertNotIn("Ceasefire", texts)
+
+    def test_trial_event_group_state_survives_rerender(self):
+        trial = self._hairpin_trial()
+        upcoming = self._upcoming_current("Ceasefire")
+        self.app._save_trial_links(core.link_trial_event({}, trial, upcoming.key))
+        self.app._notebook.select(3)
+        self.app.update()
+        self.app.toggle_trial_event_group(trial.id, "upcoming")
+        self.app.update()
+        self.assertIn("Ceasefire", " ".join(self._texts(self.app._trials_body)))
+
+        self.app._notebook.select(0)
+        self.app.update()
+        self.app._notebook.select(3)
+        self.app.update()
+        texts = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Ceasefire", texts)
+        self.assertIn("Hide upcoming event (1)", texts)
+
+    def test_trial_events_without_hidden_groups_have_no_toggle_buttons(self):
+        trial = self._hairpin_trial()
+        now = self.app._now()
+        live = next(occ for occ in self.app._occurrences if occ.status(now) == "live")
+        self.app._save_trial_links(core.link_trial_event({}, trial, live.key))
+        self.app._notebook.select(3)
+        self.app.update()
+        texts = " ".join(self._texts(self.app._trials_body))
+        self.assertIn(live.condition_name, texts)
+        self.assertNotIn("Show upcoming", texts)
+        self.assertNotIn("Show past", texts)
+
+        upcoming = self._upcoming_current("Snowblind")
+        self.app._save_trial_links(
+            core.link_trial_event(self.app._trial_links, trial, upcoming.key)
+        )
+        self.app.update()
+        texts = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Show upcoming event (1)", texts)
+        self.assertNotIn("Show past", texts)
 
 
 if __name__ == "__main__":

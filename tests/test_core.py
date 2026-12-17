@@ -136,6 +136,15 @@ class NormalizeTests(unittest.TestCase):
     def test_normalize_empty_result_for_uncovered_region(self):
         self.assertEqual(core.normalize(make_payload(), "oceania"), [])
 
+    def test_normalize_by_region_covers_every_region(self):
+        by_region = core.normalize_by_region(make_payload())
+        self.assertEqual(set(by_region), set(core.REGIONS))
+        self.assertEqual(by_region["europe"], core.normalize(make_payload(), "europe"))
+        self.assertEqual(by_region["brazil"], core.normalize(make_payload(), "brazil"))
+        self.assertEqual(by_region["oceania"], [])
+        with self.assertRaises(ValueError):
+            core.normalize_by_region({"conditions": "nope"})
+
     def test_normalize_rejects_unknown_region_and_bad_payloads(self):
         with self.assertRaises(ValueError):
             core.normalize(make_payload(), "mars")
@@ -471,6 +480,29 @@ class GroupingAndFormattingTests(unittest.TestCase):
         label = core.format_day_label(date(2026, 12, 16))
         self.assertIn("16", label)
         self.assertEqual(len(label.split()), 3)
+
+    def test_next_hour_boundary(self):
+        mid_hour = datetime(2026, 12, 16, 13, 37, 12, 500000, tzinfo=UTC)
+        self.assertEqual(
+            core.next_hour_boundary(mid_hour), datetime(2026, 12, 16, 14, 0, tzinfo=UTC)
+        )
+        one_second_before = datetime(2026, 12, 16, 13, 59, 59, tzinfo=UTC)
+        self.assertEqual(
+            core.next_hour_boundary(one_second_before),
+            datetime(2026, 12, 16, 14, 0, tzinfo=UTC),
+        )
+        exact_boundary = datetime(2026, 12, 16, 14, 0, tzinfo=UTC)
+        self.assertEqual(
+            core.next_hour_boundary(exact_boundary),
+            datetime(2026, 12, 16, 15, 0, tzinfo=UTC),
+        )
+        last_second = datetime(2026, 12, 16, 23, 59, 59, tzinfo=UTC)
+        self.assertEqual(
+            core.next_hour_boundary(last_second), datetime(2026, 12, 17, 0, 0, tzinfo=UTC)
+        )
+        self.assertEqual(
+            core.next_hour_boundary(mid_hour).utcoffset(), timedelta(0)
+        )
 
     def test_countdown_text_and_progress(self):
         live = occ(start=NOW - timedelta(minutes=15), hours=1)

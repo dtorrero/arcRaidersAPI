@@ -10,7 +10,7 @@ import tkinter as tk
 import webbrowser
 import tkinter.font as tkfont
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Sequence
@@ -54,6 +54,10 @@ def badge_style(kind: str) -> str:
 class ScrollFrame(ttk.Frame):
     """Vertically scrollable container; add children to ``self.body``."""
 
+    # Rebuilt content is laid out over several <Configure> passes; keep
+    # re-applying a restored offset until the layout has been stable this long.
+    RESTORE_SETTLE_MS = 80
+
     def __init__(self, parent: tk.Misc, *, bg: str, **kwargs: Any) -> None:
         super().__init__(parent, **kwargs)
         self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
@@ -67,15 +71,71 @@ class ScrollFrame(ttk.Frame):
         self._window = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
         self.body.bind("<Configure>", self._on_body_configure)
         self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self._pending_offset: float | None = None
+        self._restore_job: str | None = None
+        self._apply_job: str | None = None
 
     def _on_body_configure(self, _event: Any = None) -> None:
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        self._apply_pending_offset()
 
     def _on_canvas_configure(self, event: Any) -> None:
         self.canvas.itemconfigure(self._window, width=event.width)
 
     def scroll_by(self, steps: int) -> None:
         self.canvas.yview_scroll(steps, "units")
+
+    def scroll_offset(self) -> float:
+        """Current vertical scroll offset in pixels from the top of the body."""
+        return float(self.canvas.canvasy(0))
+
+    def restore_offset(self, offset: float) -> None:
+        """Scroll back to ``offset`` once rebuilt content has been laid out."""
+        self._pending_offset = max(0.0, float(offset))
+        self._arm_restore_settle()
+        self._cancel_job("_apply_job")
+        self._apply_job = self.after_idle(self._apply_from_idle)
+
+    def destroy(self) -> None:
+        self._cancel_job("_restore_job")
+        self._cancel_job("_apply_job")
+        super().destroy()
+
+    def _apply_from_idle(self) -> None:
+        self._apply_job = None
+        self._apply_pending_offset()
+
+    def _arm_restore_settle(self) -> None:
+        self._cancel_job("_restore_job")
+        self._restore_job = self.after(self.RESTORE_SETTLE_MS, self._finish_restore)
+
+    def _finish_restore(self) -> None:
+        self._restore_job = None
+        self._pending_offset = None
+
+    def _cancel_job(self, attribute: str) -> None:
+        job = getattr(self, attribute)
+        if job is None:
+            return
+        try:
+            self.after_cancel(job)
+        except (tk.TclError, ValueError):
+            pass
+        setattr(self, attribute, None)
+
+    def _apply_pending_offset(self) -> None:
+        if self._pending_offset is None:
+            return
+        region = self.canvas.bbox("all")
+        if region is None:
+            return
+        total = float(region[3] - region[1])
+        if total <= 0:
+            return
+        viewport = float(self.canvas.winfo_height())
+        clamped = min(self._pending_offset, max(total - viewport, 0.0))
+        self.canvas.yview_moveto(clamped / total)
+        self._arm_restore_settle()
 
 
 class NoteDialog(tk.Toplevel):
@@ -300,7 +360,10 @@ class CheckPickerDialog(tk.Toplevel):
     """Modal checklist picker used for trial <-> event linking.
 
     ``rows`` holds ``(key, label, checked)`` items; a ``None`` key renders as a
-    section header. ``on_apply`` receives the set of ticked keys.
+    section header. ``on_apply`` receives the set of ticked keys.  With
+    ``groups`` (group id, label, default checked) and ``row_groups`` (row key
+    -> group id), a checkbox per group filters which rows are listed; ticked
+    state is kept for rows hidden by an unticked group.
     """
 
     def __init__(
@@ -315,11 +378,19 @@ class CheckPickerDialog(tk.Toplevel):
         searchable: bool = False,
         select_all: bool = False,
         empty_text: str = "Nothing to select.",
+        groups: Sequence[tuple[str, str, bool]] | None = None,
+        row_groups: dict[str, str] | None = None,
     ) -> None:
         super().__init__(parent)
         self._on_apply = on_apply
         self._rows = rows
         self._empty_text = empty_text
+        self._groups: list[tuple[str, str, bool]] = list(groups or ())
+        self._row_groups: dict[str, str] = dict(row_groups or {})
+        self._group_vars: dict[str, tk.BooleanVar] = {
+            group_id: tk.BooleanVar(value=bool(checked))
+            for group_id, _label, checked in self._groups
+        }
         self._vars: dict[str, tk.BooleanVar] = {
             key: tk.BooleanVar(value=bool(checked))
             for key, _label, checked in rows
@@ -354,17 +425,33 @@ class CheckPickerDialog(tk.Toplevel):
             ).pack(anchor="w", pady=(2, 0))
 
         row_index = 1
+        if self._groups:
+            group_row = ttk.Frame(self, padding=(14, 2, 14, 2))
+            group_row.grid(row=row_index, column=0, sticky="ew")
+            ttk.Label(group_row, text="Regions", style="Muted.TLabel").pack(
+                side="left", padx=(0, 8)
+            )
+            for group_id, label, _checked in self._groups:
+                ttk.Checkbutton(
+                    group_row,
+                    text=label,
+                    variable=self._group_vars[group_id],
+                    style="Small.TCheckbutton",
+                    command=self._on_group_toggled,
+                ).pack(side="left", padx=(0, 10))
+            row_index += 1
+
         self._search_entry: ttk.Entry | None = None
         if searchable:
             search_row = ttk.Frame(self, padding=(14, 4, 14, 4))
-            search_row.grid(row=1, column=0, sticky="ew")
+            search_row.grid(row=row_index, column=0, sticky="ew")
             ttk.Label(search_row, text="Search", style="Muted.TLabel").pack(
                 side="left", padx=(0, 6)
             )
             self._search_entry = ttk.Entry(search_row, textvariable=self._search_var)
             self._search_entry.pack(side="left", fill="x", expand=True)
             self._search_var.trace_add("write", self._on_search_changed)
-            row_index = 2
+            row_index += 1
 
         if select_all:
             select_row = ttk.Frame(self, padding=(14, 0, 14, 2))
@@ -413,7 +500,50 @@ class CheckPickerDialog(tk.Toplevel):
             self._sync_select_all()
             return
         shown = 0
-        for key, label, _checked in self._rows:
+        if not self._groups:
+            shown = self._populate_rows(content, self._rows, query)
+        else:
+            ungrouped = [
+                row
+                for row in self._rows
+                if row[0] is None or row[0] not in self._row_groups
+            ]
+            shown += self._populate_rows(content, ungrouped, query)
+            for group_id, label, _checked in self._groups:
+                if not self._group_enabled(group_id):
+                    continue
+                group_rows = [
+                    row
+                    for row in self._rows
+                    if row[0] is not None
+                    and self._row_groups.get(row[0]) == group_id
+                ]
+                if not any(
+                    self._row_label_matches(row[1], query) for row in group_rows
+                ):
+                    continue
+                ttk.Label(content, text=label.upper(), style="Heading.TLabel").pack(
+                    anchor="w", pady=(10, 2)
+                )
+                shown += self._populate_rows(content, group_rows, query)
+        if shown == 0:
+            ttk.Label(
+                content, text="No entries match the search.", style="Empty.TLabel"
+            ).pack(anchor="w", padx=4, pady=10)
+        self._sync_select_all()
+
+    @staticmethod
+    def _row_label_matches(label: str, query: str) -> bool:
+        return not query or query in label.casefold()
+
+    def _populate_rows(
+        self,
+        content: tk.Misc,
+        rows: list[tuple[str | None, str, bool | None]],
+        query: str,
+    ) -> int:
+        shown = 0
+        for key, label, _checked in rows:
             if key is None:
                 if query:
                     continue
@@ -421,18 +551,23 @@ class CheckPickerDialog(tk.Toplevel):
                     anchor="w", pady=(10, 2)
                 )
                 continue
-            if query and query not in label.casefold():
+            if not self._row_label_matches(label, query):
                 continue
             shown += 1
             self._visible_keys.append(key)
             ttk.Checkbutton(
                 content, text=label, variable=self._vars[key], style="Small.TCheckbutton"
             ).pack(anchor="w")
-        if shown == 0:
-            ttk.Label(
-                content, text="No entries match the search.", style="Empty.TLabel"
-            ).pack(anchor="w", padx=4, pady=10)
-        self._sync_select_all()
+        return shown
+
+    def _group_enabled(self, group_id: str) -> bool:
+        var = self._group_vars.get(group_id)
+        return True if var is None else bool(var.get())
+
+    def _on_group_toggled(self) -> None:
+        query = self._search_var.get().strip().casefold()
+        self._search_text = query
+        self._populate(query)
 
     def _sync_select_all(self) -> None:
         if not self._select_all_enabled or self._select_all_button is None:
@@ -520,7 +655,13 @@ class CheckPickerDialog(tk.Toplevel):
 class App(tk.Tk):
     """Main application window."""
 
-    AUTO_REFRESH_SECONDS = 60
+    # Map conditions rotate on the hour, so the automatic refresh is aligned to
+    # the next UTC top-of-hour instead of polling on a fixed interval.  The
+    # upstream endpoint serves ``cache-control: max-age=60``, so waiting a few
+    # seconds past the boundary avoids receiving the previous hour's payload.
+    HOUR_REFRESH_GRACE_SECONDS = 5
+    # A failed automatic refresh retries sooner than the next hour boundary.
+    RETRY_REFRESH_SECONDS = 60
 
     def __init__(
         self,
@@ -545,8 +686,14 @@ class App(tk.Tk):
         self._trials_fetcher = trials_fetcher or api.fetch_trials
         self._state = store.load_state()
         self._favorites: set[str] = set(self._state["favorites"])
+        self._favorite_regions: dict[str, str] = dict(
+            self._state.get("favorite_regions") or {}
+        )
         self._notes: dict[str, str] = dict(self._state["notes"])
         self._trial_links: dict[str, dict[str, Any]] = dict(self._state.get("trial_links") or {})
+        # Trials tab: planned events are live-only by default; these tokens
+        # remember which (trial id, "upcoming"|"past") groups the user expanded.
+        self._trial_event_expanded: set[tuple[str, str]] = set()
         self._trial_points: dict[str, int] = dict(self._state.get("trial_points") or {})
         self._trials_feed: core.TrialFeed | None = None
         self._trials_error: str | None = None
@@ -564,12 +711,14 @@ class App(tk.Tk):
 
         self._payload: dict[str, Any] | None = None
         self._occurrences: list[core.Occurrence] = []
+        self._region_occurrences: dict[str, list[core.Occurrence]] = {}
+        self._occurrence_index: dict[str, tuple[str, core.Occurrence]] = {}
         self._pair_kinds: dict[str, str] = {}
         self._last_updated: datetime | None = None
         self._last_error: str | None = None
         self._save_error: str | None = None
         self._loading = False
-        self._refresh_due = self.AUTO_REFRESH_SECONDS
+        self._refresh_at: datetime = self._next_refresh_at(self._now())
         self._status_snapshot: dict[str, str] = {}
 
         self._tick_updaters: dict[str, list[Callable[[], None]]] = {
@@ -686,6 +835,7 @@ class App(tk.Tk):
         style.configure("CardTitleDim.TLabel", background=COLORS["card"], foreground=COLORS["dim"], font=self._font_bold)
         style.configure("CardMuted.TLabel", background=COLORS["card"], foreground=COLORS["muted"], font=self._font_small)
         style.configure("CardMutedDim.TLabel", background=COLORS["card"], foreground=COLORS["dim"], font=self._font_small)
+        style.configure("CardLive.TLabel", background=COLORS["card"], foreground=COLORS["live"], font=self._font_bold)
         style.configure("CardNote.TLabel", background=COLORS["card"], foreground=COLORS["accent"], font=self._font_small)
 
         style.configure("BadgeMajor.TLabel", background=COLORS["major"], foreground="#ffffff", font=self._font_small, padding=(6, 1))
@@ -885,6 +1035,13 @@ class App(tk.Tk):
         self._saved_body = self._saved_scroll.body
         self._trials_body = self._trials_scroll.body
         self._summary_body = self._summary_scroll.body
+        self._tab_scrolls: dict[str, ScrollFrame] = {
+            "live": self._live_scroll,
+            "schedule": self._schedule_scroll,
+            "saved": self._saved_scroll,
+            "trials": self._trials_scroll,
+            "summary": self._summary_scroll,
+        }
         self._summary_scroll.canvas.bind(
             "<Configure>", self._on_summary_canvas_configure, add="+"
         )
@@ -930,6 +1087,12 @@ class App(tk.Tk):
     def _now(self) -> datetime:
         return datetime.now(timezone.utc)
 
+    def _next_refresh_at(self, now: datetime) -> datetime:
+        """Next UTC top-of-hour boundary, plus the post-boundary grace period."""
+        return core.next_hour_boundary(now) + timedelta(
+            seconds=self.HOUR_REFRESH_GRACE_SECONDS
+        )
+
     def _startup(self) -> None:
         self._poll_fetch_queue()
         self._schedule_tick()
@@ -939,6 +1102,7 @@ class App(tk.Tk):
         if self._loading:
             return
         self._loading = True
+        self._refresh_at = self._next_refresh_at(self._now())
         self._update_status()
         worker = threading.Thread(target=self._fetch_worker, args=(force,), daemon=True)
         worker.start()
@@ -985,16 +1149,19 @@ class App(tk.Tk):
         trials_error: str | None = None,
     ) -> None:
         self._loading = False
-        self._refresh_due = self.AUTO_REFRESH_SECONDS
         changed = False
         if payload is not None:
             self._payload = payload
             self._last_updated = self._now()
             self._last_error = None
             self._rebuild_occurrences()
+            self._refresh_at = self._next_refresh_at(self._now())
             changed = True
         else:
             self._last_error = error or "Unknown error"
+            self._refresh_at = self._now() + timedelta(
+                seconds=self.RETRY_REFRESH_SECONDS
+            )
             if self._payload is None:
                 changed = True
         if trials_payload is not None:
@@ -1014,14 +1181,23 @@ class App(tk.Tk):
         self._update_footer()
 
     def _rebuild_occurrences(self) -> None:
+        self._region_occurrences = {}
         if self._payload is None:
             self._occurrences = []
         else:
             try:
-                self._occurrences = core.normalize(self._payload, self._region)
+                self._region_occurrences = core.normalize_by_region(self._payload)
+                self._occurrences = self._region_occurrences.get(self._region, [])
             except ValueError as exc:
+                self._region_occurrences = {}
                 self._occurrences = []
                 self._last_error = f"Unexpected API data: {exc}"
+        # Every region in the feed keyed by occurrence key, the selected region
+        # first, so favorite/trial-event lookups resolve against it first.
+        self._occurrence_index = {}
+        for region in (self._region, *(r for r in core.REGIONS if r != self._region)):
+            for occ in self._region_occurrences.get(region, []):
+                self._occurrence_index.setdefault(occ.key, (region, occ))
         self._pair_kinds = {}
         for occ in self._occurrences:
             self._pair_kinds.setdefault(occ.pair_key, occ.kind)
@@ -1190,6 +1366,8 @@ class App(tk.Tk):
         self._render_tab(self._current_tab)
 
     def _render_tab(self, name: str) -> None:
+        scroll = self._tab_scrolls.get(name)
+        offset = scroll.scroll_offset() if scroll is not None else 0.0
         if name == "live":
             self._render_live()
         elif name == "schedule":
@@ -1201,6 +1379,8 @@ class App(tk.Tk):
         else:
             self._render_summary()
         self._dirty[name] = False
+        if scroll is not None and offset > 0:
+            scroll.restore_offset(offset)
 
     @staticmethod
     def _clear_children(widget: tk.Misc) -> None:
@@ -1213,11 +1393,9 @@ class App(tk.Tk):
         self.after(1000, self._tick)
 
     def _tick(self) -> None:
-        if self._refresh_due > 0:
-            self._refresh_due -= 1
-        if self._refresh_due <= 0 and not self._loading:
-            self.refresh(force=True)
         now = self._now()
+        if now >= self._refresh_at and not self._loading:
+            self.refresh(force=True)
         for name in TAB_NAMES:
             for update in list(self._tick_updaters[name]):
                 try:
@@ -1234,7 +1412,12 @@ class App(tk.Tk):
 
     def _snapshot_statuses(self, now: datetime | None = None) -> dict[str, str]:
         moment = now or self._now()
-        return {occ.key: occ.status(moment) for occ in self._occurrences}
+        # Every region in the feed, so a transition in a linked event from any
+        # region refreshes the tabs that show it (Trials, Saved, …).
+        return {
+            key: occ.status(moment)
+            for key, (_region, occ) in self._occurrence_index.items()
+        }
 
     def _update_status(self) -> None:
         if self._loading:
@@ -1247,10 +1430,11 @@ class App(tk.Tk):
             return
         updated = core.to_local(self._last_updated).strftime("%H:%M:%S")
         entries = len(self._payload.get("conditions", [])) if isinstance(self._payload, dict) else 0
+        next_refresh = core.to_local(self._refresh_at).strftime("%H:%M")
         parts = [
             f"Updated {updated}",
             f"{entries} entries in feed",
-            f"auto-refresh in {max(self._refresh_due, 0)}s",
+            f"auto-refresh {next_refresh}",
         ]
         if self._last_error:
             parts.append("retrying — showing last good data")
@@ -1285,15 +1469,50 @@ class App(tk.Tk):
 
     # ------------------------------------------------------- stars and notes
 
-    def _kind_for_key(self, key: str) -> str:
+    def _lookup_occurrence(
+        self, key: str
+    ) -> tuple[str | None, core.Occurrence | None]:
+        """Region and occurrence for ``key`` from any region in the current feed."""
+        found = self._occurrence_index.get(key)
+        if found is None:
+            return None, None
+        return found
+
+    def _all_occurrences(self) -> list[core.Occurrence]:
+        """Occurrences of every region in the current feed."""
+        return [
+            occ
+            for region in core.REGIONS
+            for occ in self._region_occurrences.get(region, [])
+        ]
+
+    def _resolve_favorite(
+        self, key: str
+    ) -> tuple[str | None, core.Occurrence | None]:
+        """Region and occurrence (if in the feed) of a saved slot.
+
+        The region recorded when the slot was starred wins; legacy favorites
+        without one are resolved from the current feed across all regions.
+        """
+        stored = self._favorite_regions.get(key)
+        if stored is not None:
+            occurrences = self._region_occurrences.get(stored, [])
+            return stored, core.find_occurrence(occurrences, key)
+        return self._lookup_occurrence(key)
+
+    def _kind_for_key(self, key: str, region: str | None = None) -> str:
         try:
             map_name, condition, _ = core.split_occurrence_key(key)
         except ValueError:
             map_name, condition = core.split_pair_key(key)
-        kind = self._pair_kinds.get(core.pair_key(map_name, condition))
-        if kind:
-            return kind
-        for occ in self._occurrences:
+        if region is None or region == self._region:
+            kind = self._pair_kinds.get(core.pair_key(map_name, condition))
+            if kind:
+                return kind
+            occurrences = self._occurrences
+        else:
+            occurrences = self._region_occurrences.get(region, [])
+        for occ in occurrences:
             if occ.map_name == map_name and occ.condition_name == condition:
                 return occ.kind
         return "minor"
@@ -1325,9 +1544,12 @@ class App(tk.Tk):
     def toggle_favorite(self, key: str) -> None:
         if key in self._favorites:
             self._favorites.discard(key)
+            self._favorite_regions.pop(key, None)
         else:
             self._favorites.add(key)
+            self._favorite_regions[key] = self._region
         self._state["favorites"] = sorted(self._favorites)
+        self._state["favorite_regions"] = dict(self._favorite_regions)
         self._save_state()
         self._refresh_star_buttons()
         self._dirty["saved"] = True
@@ -1359,12 +1581,19 @@ class App(tk.Tk):
 
     def open_note_dialog(self, key: str) -> None:
         occurrence = core.find_occurrence(self._occurrences, key)
+        region: str | None = None
+        if occurrence is None:
+            region, occurrence = self._resolve_favorite(key)
         try:
             map_name, condition, start = core.split_occurrence_key(key)
         except ValueError:
             map_name, condition = core.split_pair_key(key)
             start = None
-        kind = occurrence.kind if occurrence is not None else self._kind_for_key(key)
+        kind = (
+            occurrence.kind
+            if occurrence is not None
+            else self._kind_for_key(key, region)
+        )
         heading = f"{map_name} · {condition}"
         if occurrence is not None:
             local_start = core.to_local(occurrence.start)
@@ -1443,11 +1672,13 @@ class App(tk.Tk):
             messagebox.showerror("Import failed", str(exc), parent=self)
             return
         self._favorites = set(imported["favorites"])
+        self._favorite_regions = dict(imported.get("favorite_regions") or {})
         self._notes = dict(imported["notes"])
         self._filters = core.Filters.from_dict(imported["filters"])
         self._trial_links = {key: dict(value) for key, value in imported["trial_links"].items()}
         self._trial_points = dict(imported["trial_points"])
         self._state["favorites"] = list(imported["favorites"])
+        self._state["favorite_regions"] = dict(self._favorite_regions)
         self._state["notes"] = dict(imported["notes"])
         self._state["trial_links"] = self._trial_links
         self._state["trial_points"] = self._trial_points
@@ -1481,8 +1712,10 @@ class App(tk.Tk):
         if not confirmed:
             return
         self._favorites.clear()
+        self._favorite_regions.clear()
         self._notes.clear()
         self._state["favorites"] = []
+        self._state["favorite_regions"] = {}
         self._state["notes"] = {}
         self._save_state()
         self._refresh_star_buttons()
@@ -1614,6 +1847,7 @@ class App(tk.Tk):
         occurrence_key: str,
         occurrence: core.Occurrence | None,
         now: datetime,
+        region: str | None = None,
     ) -> str:
         try:
             map_name, condition, start = core.split_occurrence_key(occurrence_key)
@@ -1626,11 +1860,14 @@ class App(tk.Tk):
                 f" · {map_name} · {condition} · not in the current API window"
             )
         local_start = core.to_local(occurrence.start)
-        return (
+        text = (
             f"{core.format_day_label(local_start.date())} "
             f"{core.format_time_range(occurrence.start, occurrence.end)}"
             f" · {map_name} · {condition} · {core.countdown_text(occurrence, now)}"
         )
+        if region is not None:
+            return f"{text} · {core.REGION_LABELS.get(region, region)}"
+        return text
 
     def _trial_info(self, trial_id: str) -> tuple[str, str]:
         if self._trials_feed is not None:
@@ -1698,7 +1935,7 @@ class App(tk.Tk):
     def clear_ended_trial_events(self, *, confirm: bool = True) -> int:
         """Remove events that have ended (or left the feed) from all trials."""
         pruned, removed = core.prune_ended_trial_events(
-            self._trial_links, self._occurrences, self._now()
+            self._trial_links, self._all_occurrences(), self._now()
         )
         if removed == 0:
             return 0
@@ -1729,24 +1966,29 @@ class App(tk.Tk):
         now = self._now()
         attached = set(core.trial_events(self._trial_links, trial.id))
         rows: list[tuple[str | None, str, bool | None]] = []
-        missing = [
-            key for key in attached if core.find_occurrence(self._occurrences, key) is None
-        ]
+        row_groups: dict[str, str] = {}
+        known_keys = set(self._occurrence_index)
+        missing = [key for key in attached if key not in known_keys]
         if missing:
             rows.append((None, "ATTACHED — OUTSIDE THE CURRENT API WINDOW", None))
             for key in core.sort_occurrence_keys(missing):
                 rows.append((key, self._event_slot_text(key, None, now), True))
-        rows.append((None, "UPCOMING IN THE CURRENT API WINDOW", None))
-        for occurrence in self._occurrences:
-            if occurrence.end <= now:
-                continue
-            rows.append(
-                (
-                    occurrence.key,
-                    self._event_slot_text(occurrence.key, occurrence, now),
-                    occurrence.key in attached,
+        for region in core.REGIONS:
+            for occurrence in self._region_occurrences.get(region, []):
+                if occurrence.end <= now or occurrence.key in row_groups:
+                    continue
+                row_groups[occurrence.key] = region
+                rows.append(
+                    (
+                        occurrence.key,
+                        self._event_slot_text(occurrence.key, occurrence, now),
+                        occurrence.key in attached,
+                    )
                 )
-            )
+        groups = [
+            (region, core.REGION_LABELS[region], region == self._region)
+            for region in core.REGIONS
+        ]
 
         def on_apply(selected: set[str]) -> None:
             self._apply_trial_events(trial, selected)
@@ -1754,13 +1996,18 @@ class App(tk.Tk):
         CheckPickerDialog(
             self,
             heading=f"Add events — {trial.name}",
-            subheading="Tick the map · condition · day/time slots planned for this trial.",
+            subheading=(
+                "Tick the regions to show, then the map · condition · day/time "
+                "slots planned for this trial."
+            ),
             rows=rows,
+            groups=groups,
+            row_groups=row_groups,
             on_apply=on_apply,
             apply_text="Attach selected",
             searchable=True,
             select_all=True,
-            empty_text="No upcoming conditions in the current API window.",
+            empty_text="No upcoming conditions in the API window.",
         )
 
     def open_trial_link_dialog(self, occurrence_key: str) -> None:
@@ -1791,11 +2038,12 @@ class App(tk.Tk):
                 {trial_id: meta.get(trial_id, (trial_id, "")) for trial_id in selected},
             )
 
+        sub_region, sub_occurrence = self._lookup_occurrence(occurrence_key)
         CheckPickerDialog(
             self,
             heading="Trials for this event",
             subheading=self._event_slot_text(
-                occurrence_key, core.find_occurrence(self._occurrences, occurrence_key), now
+                occurrence_key, sub_occurrence, now, sub_region
             ),
             rows=rows,
             on_apply=on_apply,
@@ -1883,7 +2131,7 @@ class App(tk.Tk):
             selector_row, text=f"{len(week.trials)} trials", style="Muted.TLabel"
         ).pack(side="left", padx=(10, 0))
         _, ended_count = core.prune_ended_trial_events(
-            self._trial_links, self._occurrences, now
+            self._trial_links, self._all_occurrences(), now
         )
         if ended_count:
             ttk.Button(
@@ -1996,23 +2244,97 @@ class App(tk.Tk):
                 style="CardMuted.TLabel",
             ).pack(anchor="w")
             return
-        for occurrence_key in events:
+        live, upcoming, past = self._group_trial_events(events, now)
+        for occurrence_key in live:
             self._build_trial_event_row(events_frame, trial.id, occurrence_key, now)
+        self._build_trial_event_group(events_frame, trial.id, "upcoming", upcoming, now)
+        self._build_trial_event_group(events_frame, trial.id, "past", past, now)
+
+    def _group_trial_events(
+        self, events: Sequence[str], now: datetime
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Split planned events into (live, upcoming, past) keeping time order."""
+        live: list[str] = []
+        upcoming: list[str] = []
+        past: list[str] = []
+        for occurrence_key in events:
+            _region, occurrence = self._lookup_occurrence(occurrence_key)
+            if occurrence is None:
+                past.append(occurrence_key)
+                continue
+            status = occurrence.status(now)
+            if status == "live":
+                live.append(occurrence_key)
+            elif status == "upcoming":
+                upcoming.append(occurrence_key)
+            else:
+                past.append(occurrence_key)
+        return live, upcoming, past
+
+    def toggle_trial_event_group(self, trial_id: str, category: str) -> None:
+        token = (trial_id, category)
+        if token in self._trial_event_expanded:
+            self._trial_event_expanded.discard(token)
+        else:
+            self._trial_event_expanded.add(token)
+        self._mark_dirty("trials")
+        if self._current_tab == "trials":
+            self._render_active()
+
+    def _build_trial_event_group(
+        self,
+        parent: tk.Misc,
+        trial_id: str,
+        category: str,
+        keys: Sequence[str],
+        now: datetime,
+    ) -> None:
+        if not keys:
+            return
+        expanded = (trial_id, category) in self._trial_event_expanded
+        count = len(keys)
+        plural = "" if count == 1 else "s"
+        verb = "Hide" if expanded else "Show"
+        arrow = "▾" if expanded else "▸"
+        ttk.Button(
+            parent,
+            text=f"{arrow} {verb} {category} event{plural} ({count})",
+            style="Card.TButton",
+            command=lambda item=trial_id, cat=category: self.toggle_trial_event_group(
+                item, cat
+            ),
+            takefocus=False,
+        ).pack(anchor="w", pady=(2, 2))
+        if expanded:
+            for occurrence_key in keys:
+                self._build_trial_event_row(parent, trial_id, occurrence_key, now)
+
+    @staticmethod
+    def _trial_event_style(occurrence: core.Occurrence | None, now: datetime) -> str:
+        if occurrence is None or occurrence.end <= now:
+            return "CardMuted.TLabel"
+        if occurrence.status(now) == "live":
+            return "CardLive.TLabel"
+        return "Card.TLabel"
 
     def _build_trial_event_row(
         self, parent: tk.Misc, trial_id: str, occurrence_key: str, now: datetime
     ) -> None:
         row = ttk.Frame(parent, style="Card.TFrame")
         row.pack(fill="x", pady=1)
-        occurrence = core.find_occurrence(self._occurrences, occurrence_key)
-        active = occurrence is not None and occurrence.end > now
+        region, occurrence = self._lookup_occurrence(occurrence_key)
+        live = occurrence is not None and occurrence.status(now) == "live"
+        if live:
+            ttk.Label(row, text="LIVE", style="BadgeLive.TLabel").pack(
+                side="left", padx=(0, 6)
+            )
         text_var = tk.StringVar(
-            value=self._event_slot_text(occurrence_key, occurrence, now)
+            value=self._event_slot_text(occurrence_key, occurrence, now, region)
         )
         ttk.Label(
             row,
             textvariable=text_var,
-            style="Card.TLabel" if active else "CardMuted.TLabel",
+            style=self._trial_event_style(occurrence, now),
         ).pack(side="left")
         ttk.Button(
             row,
@@ -2027,8 +2349,9 @@ class App(tk.Tk):
             var: tk.StringVar = text_var,
             key: str = occurrence_key,
             occ: core.Occurrence | None = occurrence,
+            occ_region: str | None = region,
         ) -> None:
-            var.set(self._event_slot_text(key, occ, self._now()))
+            var.set(self._event_slot_text(key, occ, self._now(), occ_region))
 
         self._tick_updaters["trials"].append(update_text)
 
@@ -2133,7 +2456,7 @@ class App(tk.Tk):
     def _apply_summary_resize(self) -> None:
         self._summary_resize_job = None
         if self._current_tab == "summary":
-            self._render_summary()
+            self._render_tab("summary")
 
     def _render_summary(self) -> None:
         body = self._summary_body
@@ -2690,39 +3013,51 @@ class App(tk.Tk):
             _, _, start = core.split_occurrence_key(key)
         except ValueError:
             return (2, 0.0, key)
-        occurrence = core.find_occurrence(self._occurrences, key)
+        _, occurrence = self._resolve_favorite(key)
         stamp = start.timestamp()
         if occurrence is not None and occurrence.end > now:
             return (0, stamp, key)
         return (1, -stamp, key)
 
     def _saved_status_text(
-        self, key: str, occurrence: core.Occurrence | None, now: datetime
+        self,
+        key: str,
+        occurrence: core.Occurrence | None,
+        now: datetime,
+        region: str | None = None,
     ) -> str:
         try:
             _, _, start = core.split_occurrence_key(key)
         except ValueError:
             return "Unrecognised saved entry"
+        # Every slot with a known region shows it, so slots saved for another
+        # region are not mistaken for slots that dropped out of the window.
+        region_label = (
+            core.REGION_LABELS.get(region, region) if region is not None else None
+        )
         if occurrence is None:
             local = core.to_local(start)
-            return (
-                f"{core.format_day_label(local.date())} {local:%H:%M} local"
-                " · no longer in the current API window"
-            )
+            text = f"{core.format_day_label(local.date())} {local:%H:%M} local"
+            if region_label is not None:
+                return f"{text} · {region_label}"
+            return f"{text} · no longer in the current API window"
         local_start = core.to_local(occurrence.start)
-        return (
+        text = (
             f"{core.format_day_label(local_start.date())} "
             f"{core.format_time_range(occurrence.start, occurrence.end)}"
             f" · {core.countdown_text(occurrence, now)}"
         )
+        if region_label is not None:
+            return f"{text} · {region_label}"
+        return text
 
     def _build_saved_card(self, parent: tk.Misc, key: str, now: datetime) -> None:
         try:
             map_name, condition, _ = core.split_occurrence_key(key)
         except ValueError:
             return
-        occurrence = core.find_occurrence(self._occurrences, key)
-        kind = occurrence.kind if occurrence is not None else self._kind_for_key(key)
+        region, occurrence = self._resolve_favorite(key)
+        kind = occurrence.kind if occurrence is not None else self._kind_for_key(key, region)
         note = self._notes.get(key, "").strip()
 
         card = ttk.Frame(parent, style="Card.TFrame", padding=(12, 10))
@@ -2756,7 +3091,9 @@ class App(tk.Tk):
             takefocus=False,
         ).pack(side="left", padx=(6, 0))
 
-        status_var = tk.StringVar(value=self._saved_status_text(key, occurrence, now))
+        status_var = tk.StringVar(
+            value=self._saved_status_text(key, occurrence, now, region)
+        )
         ttk.Label(card, textvariable=status_var, style="CardMuted.TLabel").grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(8, 0)
         )
@@ -2765,8 +3102,11 @@ class App(tk.Tk):
             var: tk.StringVar = status_var,
             item: core.Occurrence | None = occurrence,
             saved_key: str = key,
+            saved_region: str | None = region,
         ) -> None:
-            var.set(self._saved_status_text(saved_key, item, self._now()))
+            var.set(
+                self._saved_status_text(saved_key, item, self._now(), saved_region)
+            )
 
         self._tick_updaters["saved"].append(update_status)
 
