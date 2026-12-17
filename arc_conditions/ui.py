@@ -179,6 +179,7 @@ class CheckPickerDialog(tk.Toplevel):
         on_apply: Callable[[set[str]], None],
         apply_text: str = "Apply",
         searchable: bool = False,
+        select_all: bool = False,
         empty_text: str = "Nothing to select.",
     ) -> None:
         super().__init__(parent)
@@ -194,6 +195,14 @@ class CheckPickerDialog(tk.Toplevel):
         self._search_text = ""
         self._search_job: str | None = None
         self._activate_job: str | None = None
+        self._select_all_enabled = select_all
+        self._visible_keys: list[str] = []
+        self._bulk = False
+        self._select_all_var = tk.BooleanVar(value=False)
+        self._select_all_button: ttk.Checkbutton | None = None
+        if select_all:
+            for var in self._vars.values():
+                var.trace_add("write", self._on_var_changed)
         self.title(heading[:60] or "Select")
         self.configure(bg=COLORS["bg"])
         self.transient(parent)
@@ -223,6 +232,18 @@ class CheckPickerDialog(tk.Toplevel):
             self._search_var.trace_add("write", self._on_search_changed)
             row_index = 2
 
+        if select_all:
+            select_row = ttk.Frame(self, padding=(14, 0, 14, 2))
+            select_row.grid(row=row_index, column=0, sticky="ew")
+            self._select_all_button = ttk.Checkbutton(
+                select_row,
+                text="Select all shown",
+                variable=self._select_all_var,
+                command=self._on_select_all_toggled,
+            )
+            self._select_all_button.pack(side="left")
+            row_index += 1
+
         list_wrapper = ttk.Frame(self, padding=(14, 2, 14, 2))
         list_wrapper.grid(row=row_index, column=0, sticky="nsew")
         list_wrapper.rowconfigure(0, weight=1)
@@ -250,10 +271,12 @@ class CheckPickerDialog(tk.Toplevel):
         content = self._scroll.body
         for child in content.winfo_children():
             child.destroy()
+        self._visible_keys = []
         if not self._rows:
             ttk.Label(
                 content, text=self._empty_text, style="Empty.TLabel"
             ).pack(anchor="w", padx=4, pady=10)
+            self._sync_select_all()
             return
         shown = 0
         for key, label, _checked in self._rows:
@@ -267,6 +290,7 @@ class CheckPickerDialog(tk.Toplevel):
             if query and query not in label.casefold():
                 continue
             shown += 1
+            self._visible_keys.append(key)
             ttk.Checkbutton(
                 content, text=label, variable=self._vars[key], style="Small.TCheckbutton"
             ).pack(anchor="w")
@@ -274,6 +298,35 @@ class CheckPickerDialog(tk.Toplevel):
             ttk.Label(
                 content, text="No entries match the search.", style="Empty.TLabel"
             ).pack(anchor="w", padx=4, pady=10)
+        self._sync_select_all()
+
+    def _sync_select_all(self) -> None:
+        if not self._select_all_enabled or self._select_all_button is None:
+            return
+        total = len(self._visible_keys)
+        selected = sum(1 for key in self._visible_keys if self._vars[key].get())
+        self._select_all_button.configure(text=f"Select all shown ({total})")
+        if total == 0:
+            self._select_all_button.state(["disabled"])
+            self._select_all_var.set(False)
+        else:
+            self._select_all_button.state(["!disabled"])
+            self._select_all_var.set(selected == total)
+
+    def _on_select_all_toggled(self) -> None:
+        value = bool(self._select_all_var.get())
+        self._bulk = True
+        try:
+            for key in self._visible_keys:
+                self._vars[key].set(value)
+        finally:
+            self._bulk = False
+        self._sync_select_all()
+
+    def _on_var_changed(self, *_args: Any) -> None:
+        if self._bulk:
+            return
+        self._sync_select_all()
 
     def _activate(self) -> None:
         self._activate_job = None
@@ -1487,6 +1540,7 @@ class App(tk.Tk):
             on_apply=on_apply,
             apply_text="Attach selected",
             searchable=True,
+            select_all=True,
             empty_text="No upcoming conditions in the current API window.",
         )
 

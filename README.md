@@ -194,7 +194,10 @@ tab works text-only with a ⚑ placeholder.
 
 **Planning**: in the Trials tab click **Add event…** on a trial to tick any
 upcoming/live map · condition · day/time slot of the current schedule window;
-on any Schedule/Live card click **⚑ Trial…** to tick which trials that slot is
+the picker has a search box and a **Select all shown (N)** checkbox that ticks
+every row currently listed — e.g. search “matriarch”, tick it and all matching
+slots are attached at once (rows hidden by the search keep their state). On
+any Schedule/Live card click **⚑ Trial…** to tick which trials that slot is
 for. Chips on the cards and the event rows on the trials show the links both
 ways. When attached events have ended (or left the API window) the Trials tab
 offers a **Clear ended events (N)** button that removes those stale links from

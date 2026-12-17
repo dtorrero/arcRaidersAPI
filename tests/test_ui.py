@@ -553,6 +553,74 @@ class UiTests(unittest.TestCase):
         state = store.load_state()
         self.assertEqual(state["trial_links"][hairpin.id]["events"], [keep_key])
 
+    def test_event_picker_select_all_respects_the_search(self):
+        trial = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
+        now = self.app._now()
+        upcoming = core.apply_filters(self.app._occurrences, core.Filters(), now)
+        ceasefire = [o.key for o in upcoming if o.condition_name == "Ceasefire"]
+        self.assertEqual(len(ceasefire), 2)
+        all_keys = [o.key for o in upcoming]
+
+        self.app._notebook.select(3)
+        self.app.update()
+        self.app.open_trial_event_picker(trial)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        self.assertIsNotNone(dialog._select_all_button)
+        self.assertEqual(dialog._visible_keys, all_keys)
+        self.assertEqual(
+            dialog._select_all_button.cget("text"),
+            f"Select all shown ({len(all_keys)})",
+        )
+        self.assertFalse(dialog._select_all_var.get())
+
+        # search narrows the list; select-all only ticks the visible (matching) rows
+        dialog._search_var.set("ceasefire")
+        dialog._apply_search()
+        self.assertEqual(dialog._visible_keys, ceasefire)
+        self.assertEqual(dialog._select_all_button.cget("text"), "Select all shown (2)")
+        dialog._select_all_var.set(True)
+        dialog._on_select_all_toggled()
+        self.assertTrue(all(dialog._vars[key].get() for key in ceasefire))
+        others = [key for key in all_keys if key not in ceasefire]
+        self.assertFalse(any(dialog._vars[key].get() for key in others))
+        dialog._apply()
+        self.app.update()
+        self.assertEqual(core.trial_events(self.app._trial_links, trial.id), ceasefire)
+
+        # reopen with the filter: the box reflects the two matches, individual
+        # clicks re-sync it, and unticking it clears only the visible matches
+        self.app.open_trial_event_picker(trial)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        dialog._search_var.set("ceasefire")
+        dialog._apply_search()
+        self.assertTrue(dialog._select_all_var.get())
+        dialog._vars[ceasefire[0]].set(False)
+        self.assertFalse(dialog._select_all_var.get())
+        dialog._vars[ceasefire[0]].set(True)
+        self.assertTrue(dialog._select_all_var.get())
+        dialog._select_all_var.set(False)
+        dialog._on_select_all_toggled()
+        self.assertFalse(any(dialog._vars[key].get() for key in ceasefire))
+        dialog._cancel()
+        self.app.update()
+        self.assertEqual(core.trial_events(self.app._trial_links, trial.id), ceasefire)
+
+        # no search: select all ticks every upcoming/live slot at once
+        self.app.open_trial_event_picker(trial)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        dialog._select_all_var.set(True)
+        dialog._on_select_all_toggled()
+        self.assertTrue(all(dialog._vars[key].get() for key in all_keys))
+        dialog._apply()
+        self.app.update()
+        self.assertEqual(
+            core.trial_events(self.app._trial_links, trial.id),
+            core.sort_occurrence_keys(all_keys),
+        )
+
     def test_trials_tab_error_state_when_feed_missing(self):
         def failing(**kwargs):
             raise RuntimeError("trials down")
