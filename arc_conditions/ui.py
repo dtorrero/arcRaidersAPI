@@ -12,7 +12,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from . import api, core, store, trial_images
 
@@ -32,7 +32,7 @@ COLORS = {
     "danger": "#ef6a6a",
 }
 
-TAB_NAMES = ("live", "schedule", "saved", "trials")
+TAB_NAMES = ("live", "schedule", "saved", "trials", "summary")
 
 
 def badge_style(kind: str) -> str:
@@ -542,6 +542,7 @@ class App(tk.Tk):
         self._trial_week_key: str | None = None
         self._trial_weeks: list[core.TrialWeek] = []
         self._trial_week_var = tk.StringVar()
+        self._summary_image_labels: dict[str, ttk.Label] = {}
         self._filters = core.Filters.from_dict(self._state["filters"])
         stored_region = self._state.get("region")
         self._region = stored_region if stored_region in core.REGIONS else core.guess_region()
@@ -850,11 +851,14 @@ class App(tk.Tk):
         self._notebook.add(saved_page, text="Saved ★")
         self._trials_scroll = ScrollFrame(self._notebook, bg=COLORS["bg"])
         self._notebook.add(self._trials_scroll, text="Trials ⚑")
+        self._summary_scroll = ScrollFrame(self._notebook, bg=COLORS["bg"])
+        self._notebook.add(self._summary_scroll, text="Summary")
 
         self._live_body = self._live_scroll.body
         self._schedule_body = self._schedule_scroll.body
         self._saved_body = self._saved_scroll.body
         self._trials_body = self._trials_scroll.body
+        self._summary_body = self._summary_scroll.body
         self._notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     def _install_mousewheel(self) -> None:
@@ -1163,8 +1167,10 @@ class App(tk.Tk):
             self._render_schedule()
         elif name == "saved":
             self._render_saved()
-        else:
+        elif name == "trials":
             self._render_trials()
+        else:
+            self._render_summary()
         self._dirty[name] = False
 
     @staticmethod
@@ -1996,6 +2002,199 @@ class App(tk.Tk):
             var.set(self._event_slot_text(key, occ, self._now()))
 
         self._tick_updaters["trials"].append(update_text)
+
+    # --------------------------------------------------------------- summary
+
+    def _summary_trials(self, feed: core.TrialFeed) -> tuple[core.Trial, ...]:
+        for week in feed.weeks:
+            if week.state == "active" and week.trials:
+                return week.trials
+        if feed.active:
+            return feed.active
+        for week in feed.weeks:
+            if week.state == "upcoming" and week.trials:
+                return week.trials
+        return ()
+
+    def _summary_totals_text(self, trials: Sequence[core.Trial]) -> str:
+        total_points = 0
+        goals_reached = 0
+        goals_total = 0
+        for trial in trials:
+            points = int(self._trial_points.get(trial.id, 0))
+            progress = core.trial_progress(points, trial.milestones)
+            total_points += progress.points
+            goals_reached += len(progress.reached)
+            goals_total += len(progress.milestones)
+        parts = [f"{total_points:,} pts total"]
+        if goals_total:
+            parts.append(f"{goals_reached} of {goals_total} goals reached")
+        return " · ".join(parts)
+
+    def _summary_info_text(
+        self, feed: core.TrialFeed | None, trials: Sequence[core.Trial], now: datetime
+    ) -> str:
+        parts: list[str] = []
+        if feed is not None and feed.active_window_end is not None:
+            if feed.active_window_end > now:
+                local_end = core.to_local(feed.active_window_end)
+                parts.append(
+                    f"window ends {core.format_day_label(local_end.date())} "
+                    f"{local_end:%H:%M} local "
+                    f"(in {core.format_countdown(feed.active_window_end - now)})"
+                )
+            else:
+                parts.append("current window has ended")
+        parts.append(self._summary_totals_text(trials))
+        return " · ".join(parts)
+
+    def _compact_progress_text(self, progress: core.TrialProgress) -> str:
+        points = f"{progress.points:,}"
+        if not progress.milestones:
+            return f"{points} pts"
+        if progress.complete:
+            return f"{points} pts · all goals ✓"
+        return (
+            f"{points} pts · next goal {progress.next_milestone:,} "
+            f"({progress.remaining:,} to go)"
+        )
+
+    def _render_summary(self) -> None:
+        body = self._summary_body
+        self._clear_children(body)
+        self._tick_updaters["summary"] = []
+        self._summary_image_labels = {}
+        now = self._now()
+        header = ttk.Frame(body, padding=(10, 8, 10, 2))
+        header.pack(fill="x")
+        ttk.Label(header, text="THIS WEEK'S SUMMARY", style="Heading.TLabel").pack(
+            side="left"
+        )
+        ttk.Button(
+            header, text="⟳ Refresh", command=lambda: self.refresh(force=True)
+        ).pack(side="right")
+        ttk.Label(
+            body,
+            text="Trial data & images: MetaForge — metaforge.app/arc-raiders",
+            style="Muted.TLabel",
+        ).pack(anchor="w", padx=10, pady=(0, 2))
+        if self._trials_feed is None:
+            if self._trials_error:
+                self._empty_message(
+                    body,
+                    "Could not load weekly trials:\n"
+                    + self._trials_error
+                    + "\n\nPress ⟳ Refresh (or F5) to try again.",
+                )
+            else:
+                self._empty_message(body, "Loading weekly trials…")
+            return
+        feed = self._trials_feed
+        trials = self._summary_trials(feed)
+        if not trials:
+            self._empty_message(body, "No weekly trials in the feed right now.")
+            return
+        info_var = tk.StringVar(value=self._summary_info_text(feed, trials, now))
+        ttk.Label(body, textvariable=info_var, style="Muted.TLabel").pack(
+            anchor="w", padx=10, pady=(2, 0)
+        )
+
+        def update_info(
+            var: tk.StringVar = info_var,
+            feed_ref: core.TrialFeed | None = feed,
+            items: tuple[core.Trial, ...] = trials,
+        ) -> None:
+            var.set(self._summary_info_text(feed_ref, items, self._now()))
+
+        self._tick_updaters["summary"].append(update_info)
+        if self._trials_error:
+            ttk.Label(
+                body,
+                text="⚠ " + self._trials_error + " — showing the last good data",
+                style="Error.TLabel",
+            ).pack(anchor="w", padx=10, pady=(2, 0))
+        grid = ttk.Frame(body, style="Bg.TFrame")
+        grid.pack(fill="x", padx=2, pady=(6, 8))
+        columns = 3
+        for column in range(columns):
+            grid.columnconfigure(column, weight=1, uniform="summary")
+        for index, trial in enumerate(trials):
+            row, column = divmod(index, columns)
+            self._build_summary_card(grid, trial, now).grid(
+                row=row, column=column, sticky="n", padx=6, pady=6
+            )
+
+    def _build_summary_card(
+        self, parent: tk.Misc, trial: core.Trial, now: datetime
+    ) -> ttk.Frame:
+        card = ttk.Frame(parent, style="Card.TFrame", padding=(10, 10))
+        card.columnconfigure(0, weight=1)
+        points = int(self._trial_points.get(trial.id, 0))
+        progress = core.trial_progress(points, trial.milestones)
+
+        photo = self._photo_cache.get_scored(trial.image_url, (190, 290), points)
+        if photo is not None:
+            image_label = ttk.Label(
+                card, image=photo, style="Card.TLabel", cursor="hand2"
+            )
+            image_label.bind(
+                "<Button-1>", lambda _event, item=trial: self.open_points_dialog(item)
+            )
+            image_label.pack(anchor="center")
+            self._summary_image_labels[trial.id] = image_label
+        else:
+            ttk.Label(card, text="⚑", style="CardTitle.TLabel").pack(
+                anchor="center", pady=(20, 20)
+            )
+
+        ttk.Label(
+            card,
+            text=trial.name,
+            style="CardTitle.TLabel",
+            justify="left",
+            wraplength=190,
+        ).pack(anchor="w", pady=(8, 0))
+        meta_parts: list[str] = []
+        if trial.type:
+            meta_parts.append(trial.type)
+        if trial.multiplier is not None:
+            meta_parts.append(f"×{trial.multiplier:g}")
+        if meta_parts:
+            ttk.Label(
+                card, text=" · ".join(meta_parts), style="CardMuted.TLabel"
+            ).pack(anchor="w", pady=(2, 0))
+        if progress.target is not None:
+            ttk.Progressbar(
+                card,
+                style="Live.Horizontal.TProgressbar",
+                maximum=progress.target,
+                value=min(progress.points, progress.target),
+                length=170,
+            ).pack(anchor="w", fill="x", pady=(6, 0))
+        ttk.Label(
+            card,
+            text=self._compact_progress_text(progress),
+            style="CardMuted.TLabel",
+            justify="left",
+            wraplength=190,
+        ).pack(anchor="w", pady=(4, 0))
+        events = core.trial_events(self._trial_links, trial.id)
+        events_text = (
+            f"{len(events)} event{'' if len(events) == 1 else 's'} planned"
+            if events
+            else "No events planned"
+        )
+        ttk.Label(card, text=events_text, style="CardMuted.TLabel").pack(
+            anchor="w", pady=(4, 0)
+        )
+        ttk.Button(
+            card,
+            text=f"Points: {progress.points:,}" if progress.points else "Set points…",
+            style="Card.TButton",
+            command=lambda item=trial: self.open_points_dialog(item),
+            takefocus=False,
+        ).pack(anchor="w", pady=(8, 0))
+        return card
 
     # -------------------------------------------------------------- renderers
 

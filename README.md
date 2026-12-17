@@ -37,6 +37,12 @@ to each trial (and seeing the trials on each event card).
   a `⚑ Trial…` button to tick which weekly trials that slot is planned for,
   and shows attached trials as chips (`⚑ Damage ARC using Hairpin` +
   thumbnail).
+- **Summary tab** — this week’s 5 trials as artwork cards with your current
+  points drawn over the “0” printed in each card’s artwork (score glyph
+  detected per image, cream capsule + condensed bold digits), a progress bar
+  and compact progress text, planned-events count and a `Points: …` button
+  (clicking the artwork edits the score too). The header shows the window
+  countdown, total points and goals reached for the week.
 - **Filters** — free-text search (map or condition), time window (`Live now`,
   `Next 6 h`, `Next 12 h`, `Next 24 h`, `All upcoming`, `All (incl. ended)`),
   condition type (`All`/`Major`/`Minor`), multi-select **Maps**, multi-select
@@ -62,6 +68,8 @@ to each trial (and seeing the trials on each event card).
 
 ![Trials tab with a planned event](docs/screenshots/trials.png)
 
+![Summary tab with this week’s trials, totals and scores drawn over the artwork](docs/screenshots/summary.png)
+
 ## Requirements
 
 - Python 3.10 or newer with `tkinter` (on Linux often a separate package, e.g.
@@ -69,8 +77,8 @@ to each trial (and seeing the trials on each event card).
 - No required third-party packages — only the standard library (`urllib`,
   `tkinter`, `json`, `unittest`, …).
 - Optional: **Pillow** (`pip install pillow`) to show weekly-trial thumbnails
-  (MetaForge serves WebP, which Tk cannot decode); without it the app is fully
-  functional text-only.
+  and draw your points over the trial artwork’s “0” (MetaForge serves WebP,
+  which Tk cannot decode); without it the app is fully functional text-only.
 
 ## Run
 
@@ -201,6 +209,17 @@ towards the highest milestone plus the milestone status — e.g.
 one trial id (i.e. one week) and are stored as `"trial_points": { "<trial
 id>": 1500 }` in `state.json` (included in Export/Import JSON).
 
+The **Summary** tab shows this week’s trials as artwork cards with your score
+drawn where the artwork prints “0”: the cream score glyph is detected per
+image (its position differs between cards) and replaced by a cream capsule
+carrying your points in a condensed bold font matching the card’s palette;
+`points = 0` leaves the original “0”. Below the artwork each card shows the
+trial name, progress bar and compact progress, planned-events count and a
+`Points: …` button; the artwork itself is clickable to edit the score. The
+header summarises the window end, total points and goals reached for the
+week. Drawing the score needs Pillow and the cached artwork; without them
+the tab falls back to text-only cards.
+
 **Planning**: in the Trials tab click **Add event…** on a trial to tick any
 upcoming/live map · condition · day/time slot of the current schedule window;
 the picker has a search box and a **Select all shown (N)** checkbox that ticks
@@ -256,7 +275,8 @@ arc_conditions/
                             filter summaries, trials + trial/event link helpers
   store.py                  JSON persistence (favorites, notes, trial links, filters, region)
   desktop.py                KDE/GNOME menu entry installer (.desktop file + icon + cache refresh)
-  trial_images.py           trial image download/cache + optional Pillow thumbnails
+  trial_images.py           trial image download/cache, Pillow thumbnails and the
+                            score-over-artwork overlay (glyph detection, font)
   ui.py                     tkinter UI (Live now / Schedule / Saved ★ / Trials ⚑, dialogs)
   assets/icon.png           64x64 window icon (also used by the menu entry)
 tests/

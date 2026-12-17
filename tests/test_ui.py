@@ -750,6 +750,79 @@ class UiTests(unittest.TestCase):
         )
         self.assertIsNone(missing)
 
+    def test_summary_tab_shows_totals_progress_and_events(self):
+        hairpin = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
+        bastion = next(t for t in self.app._trials_feed.active if t.trial_id == "bastion")
+        occurrence = self._live_occurrence()
+        self.app._apply_trial_events(hairpin, {occurrence.key})
+        self.app.set_trial_points(hairpin.id, 1500)
+        self.app.set_trial_points(bastion.id, 3200)
+        self.app._notebook.select(4)
+        self.app.update()
+        self.assertEqual(self.app._current_tab, "summary")
+        joined = " ".join(self._texts(self.app._summary_body))
+        self.assertIn("THIS WEEK'S SUMMARY", joined)
+        self.assertIn("MetaForge", joined)
+        self.assertIn("4,700 pts total", joined)
+        self.assertIn("4 of 6 goals reached", joined)
+        self.assertIn("Damage ARC using Hairpin", joined)
+        self.assertIn("Ride a Bastion", joined)
+        self.assertIn("1,500 pts · next goal 2,000 (500 to go)", joined)
+        self.assertIn("3,200 pts · all goals ✓", joined)
+        self.assertIn("1 event planned", joined)
+        self.assertIn("No events planned", joined)
+        self.assertIn("Points: 1,500", joined)
+        self.assertIn("Points: 3,200", joined)
+
+    @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
+    def test_summary_image_click_opens_points_dialog(self):
+        from PIL import Image, ImageDraw
+
+        hairpin = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
+        directory = Path(self._config.name) / "trial-images"
+        target = trial_images.cache_file(hairpin.image_url, directory)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        image = Image.new("RGB", (439, 670), (40, 42, 48))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle(
+            (212, 518, 227, 544), radius=7, outline=(250, 242, 228), width=3
+        )
+        image.save(target, format="PNG")
+        self.app._photo_cache = trial_images.PhotoCache(directory)
+        self.app.set_trial_points(hairpin.id, 1750)
+        self.app._notebook.select(4)
+        self.app.update()
+        label = self.app._summary_image_labels.get(hairpin.id)
+        self.assertIsNotNone(label)
+        self.assertEqual(str(label.cget("cursor")), "hand2")
+        label.event_generate("<Button-1>", x=10, y=10)
+        self.app.update()
+        dialogs = self._dialogs()
+        self.assertEqual(len(dialogs), 1)
+        dialog = dialogs[0]
+        self.assertEqual(dialog._entry_var.get(), "1750")
+        dialog._cancel()
+        self.app.update()
+        self.assertEqual(self._dialogs(), [])
+
+    def test_summary_tab_error_state_when_feed_missing(self):
+        def failing(**kwargs):
+            raise RuntimeError("trials down")
+
+        broken = ui.App(
+            fetcher=lambda **kwargs: self.payload,
+            trials_fetcher=failing,
+            autostart=False,
+        )
+        self.addCleanup(broken.destroy)
+        broken._on_fetch_done(self.payload, None, None, "trials down")
+        broken.update()
+        broken._notebook.select(4)
+        broken.update()
+        joined = " ".join(self._texts(broken._summary_body))
+        self.assertIn("Could not load weekly trials", joined)
+        self.assertIn("trials down", joined)
+
     def test_trials_tab_error_state_when_feed_missing(self):
         def failing(**kwargs):
             raise RuntimeError("trials down")
