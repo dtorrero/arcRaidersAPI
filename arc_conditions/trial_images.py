@@ -514,18 +514,38 @@ def compose_score(image: Any, points: int) -> Any:
     return working
 
 
-def _thumbnail_rgba(image: Any, size: tuple[int, int]) -> Any:
-    """Downscale an RGBA image to at most ``size`` without alpha-edge halos.
+def fit_artwork_rgba(image: Any, size: tuple[int, int]) -> Any:
+    """Trim an RGBA trial card to its visible artwork and fit it into ``size``.
 
-    Pillow resizes non-premultiplied RGBA channels independently, which drags
-    the arbitrary RGB hidden under transparent pixels into visible edges; going
-    through premultiplied ``RGBa`` avoids those dark or coloured fringes.
+    MetaForge’s trial cards are 439×670 canvases whose transparent margins
+    differ between templates (the map-specific cards with a header tab are
+    taller), so raw thumbnails make those cards look bigger than their
+    neighbours.  Cropping to the alpha bounding box and scaling the visible
+    card to fit inside ``size`` (premultiplied, so transparent edges keep
+    clean colours) makes every card in a row render at the same height; the
+    result is an RGBA canvas of exactly ``size`` with the artwork centred.
     """
     from PIL import Image
 
-    premultiplied = image.convert("RGBa")
-    premultiplied.thumbnail((int(size[0]), int(size[1])), Image.LANCZOS)
-    return premultiplied.convert("RGBA")
+    target_width = max(1, int(size[0]))
+    target_height = max(1, int(size[1]))
+    canvas = Image.new("RGBA", (target_width, target_height), (0, 0, 0, 0))
+    bounds = image.getchannel("A").getbbox()
+    if bounds is None:
+        return canvas
+    artwork = image.crop(bounds)
+    artwork_width, artwork_height = artwork.size
+    scale = min(target_width / artwork_width, target_height / artwork_height)
+    fitted_width = min(target_width, max(1, int(round(artwork_width * scale))))
+    fitted_height = min(target_height, max(1, int(round(artwork_height * scale))))
+    premultiplied = artwork.convert("RGBa").resize(
+        (fitted_width, fitted_height), Image.LANCZOS
+    )
+    fitted = premultiplied.convert("RGBA")
+    left = (target_width - fitted_width) // 2
+    top = (target_height - fitted_height) // 2
+    canvas.paste(fitted, (left, top))
+    return canvas
 
 
 class PhotoCache:
@@ -557,7 +577,7 @@ class PhotoCache:
             return None
         try:
             with Image.open(path) as image:
-                converted = _thumbnail_rgba(image.convert("RGBA"), (key[1], key[2]))
+                converted = fit_artwork_rgba(image.convert("RGBA"), (key[1], key[2]))
                 photo = ImageTk.PhotoImage(converted)
         except Exception:  # noqa: BLE001
             return None
@@ -585,7 +605,7 @@ class PhotoCache:
         try:
             with Image.open(path) as source:
                 image = compose_score(source.convert("RGBA"), points)
-                image = _thumbnail_rgba(image, (key[2], key[3]))
+                image = fit_artwork_rgba(image, (key[2], key[3]))
                 photo = ImageTk.PhotoImage(image)
         except Exception:  # noqa: BLE001
             return None

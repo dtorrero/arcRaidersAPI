@@ -40,11 +40,12 @@ to each trial (and seeing the trials on each event card).
 - **Summary tab** — this week’s 5 trials as artwork cards in one horizontal
   row, with your current points drawn where each card’s artwork prints “0”
   (score glyph detected per image, erased by inpainting the photo, replaced
-  by cream monoline digits in the same slashed style — no capsule, no font
-  file), a progress bar and compact progress text, planned-events count and
-  a `Points: …` button (clicking the artwork edits the score too). Artwork
-  size adapts to the window so all cards stay side by side. The header shows
-  the window countdown, total points and goals reached for the week.
+  by cream monoline digits in the same slashed style at the full glyph height
+  — no capsule, no font file), a progress bar and compact progress text,
+  planned-events count and a `Points: …` button (clicking the artwork edits
+  the score too). Artwork size adapts to the window, and each card is trimmed
+  to its visible container so all cards render at the same height. The header
+  shows the window countdown, total points and goals reached for the week.
 - **Filters** — free-text search (map or condition), time window (`Live now`,
   `Next 6 h`, `Next 12 h`, `Next 24 h`, `All upcoming`, `All (incl. ended)`),
   condition type (`All`/`Major`/`Minor`), multi-select **Maps**, multi-select
@@ -215,16 +216,20 @@ The **Summary** tab shows this week’s trials in a single horizontal row of
 artwork cards with your score drawn where the artwork prints “0”: the cream
 score glyph is detected per image (its position differs between cards),
 erased by inpainting the surrounding photo, and your points are drawn in its
-place as cream monoline stroke digits (slashed zero, thick rounded strokes)
-matching the printed glyph’s style — directly on the photo, without a
-capsule or any font file. The artwork size adapts to the window width so all
-five cards stay next to each other (re-rendered shortly after resizing);
-`points = 0` leaves the original “0”. Below the artwork each card shows the
-trial name, progress bar and compact progress, planned-events count and a
-`Points: …` button; the artwork itself is clickable to edit the score. The
-header summarises the window end, total points and goals reached for the
-week. Drawing the score needs Pillow and the cached artwork; without them
-the tab falls back to text-only cards.
+place as cream monoline stroke digits (slashed zero, thick rounded strokes,
+full glyph height) matching the printed glyph’s style — directly on the
+photo, without a capsule or any font file. The MetaForge cards are RGBA
+canvases with transparent margins that differ per template (map-specific
+cards with a header tab are taller), so each image is trimmed to its visible
+container and fitted into the same box: every card renders at the same
+height, with the taller template scaled to match. The artwork size adapts to
+the window width so all five cards stay next to each other (re-rendered
+shortly after resizing); `points = 0` leaves the original “0”. Below the
+artwork each card shows the trial name, progress bar and compact progress,
+planned-events count and a `Points: …` button; the artwork itself is
+clickable to edit the score. The header summarises the window end, total
+points and goals reached for the week. Drawing the score needs Pillow and the
+cached artwork; without them the tab falls back to text-only cards.
 
 **Planning**: in the Trials tab click **Add event…** on a trial to tick any
 upcoming/live map · condition · day/time slot of the current schedule window;

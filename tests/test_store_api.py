@@ -465,6 +465,40 @@ class TrialImageTests(unittest.TestCase):
         self.assertGreater(len(cream), 300)
 
     @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
+    def test_fit_artwork_rgba_trims_margins_and_normalises_templates(self):
+        from PIL import Image
+
+        def card(content_box: tuple[int, int, int, int]) -> Image.Image:
+            canvas = Image.new("RGBA", (439, 670), (0, 0, 0, 0))
+            x0, y0, x1, y1 = content_box
+            block = Image.new(
+                "RGBA", (x1 - x0 + 1, y1 - y0 + 1), (240, 235, 220, 255)
+            )
+            canvas.paste(block, (x0, y0))
+            return canvas
+
+        standard = card((20, 42, 419, 627))  # 400 × 586, like most cards
+        tall = card((21, 10, 420, 660))  # 400 × 651, map-specific header tab
+        size = (146, 214)
+        fitted_standard = trial_images.fit_artwork_rgba(standard, size)
+        fitted_tall = trial_images.fit_artwork_rgba(tall, size)
+        for fitted in (fitted_standard, fitted_tall):
+            self.assertEqual(fitted.size, size)
+            self.assertEqual(fitted.mode, "RGBA")
+        standard_bounds = fitted_standard.getchannel("A").getbbox()
+        self.assertEqual(standard_bounds, (0, 0, 146, 214))
+        tall_bounds = fitted_tall.getchannel("A").getbbox()
+        self.assertEqual(tall_bounds[1], 0)
+        self.assertEqual(tall_bounds[3], 214)
+        self.assertLess(tall_bounds[2] - tall_bounds[0], 146)
+        self.assertLessEqual(abs(tall_bounds[0] - (146 - tall_bounds[2])), 1)
+        blank = trial_images.fit_artwork_rgba(
+            Image.new("RGBA", (10, 10), (0, 0, 0, 0)), size
+        )
+        self.assertEqual(blank.size, size)
+        self.assertIsNone(blank.getchannel("A").getbbox())
+
+    @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
     def test_render_score_digits_draws_every_digit_in_style(self):
         fill = (250, 242, 228)
         for char in "0123456789":

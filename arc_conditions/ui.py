@@ -36,11 +36,14 @@ COLORS = {
 TAB_NAMES = ("live", "schedule", "saved", "trials", "summary")
 
 # Summary tab: trial cards sit in one horizontal row; each card spends 20 px
-# on card padding and 12 px on grid padx around its artwork.
+# on card padding and 12 px on grid padx around its artwork.  The visible card
+# artwork (opaque part of the 439×670 MetaForge canvas) is 400×586 for the
+# standard template — using that aspect keeps every card the same height once
+# fit_artwork_rgba() has trimmed and scaled the artwork.
 SUMMARY_CARD_OVERHEAD = 32
 SUMMARY_IMAGE_MIN_WIDTH = 84
 SUMMARY_IMAGE_MAX_WIDTH = 220
-SUMMARY_IMAGE_ASPECT = 670 / 439
+SUMMARY_IMAGE_ASPECT = 586 / 400
 SUMMARY_RESIZE_DELAY_MS = 150
 
 

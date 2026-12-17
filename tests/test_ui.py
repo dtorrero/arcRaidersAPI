@@ -227,10 +227,16 @@ class UiTests(unittest.TestCase):
         for trial in payload["weeks"][0]["trials"]:
             target = trial_images.cache_file(trial["image_url"], directory)
             target.parent.mkdir(parents=True, exist_ok=True)
-            image = Image.new("RGB", (439, 670), (40, 42, 48))
+            # Mimic the real MetaForge template: transparent 439×670 canvas
+            # with the opaque card artwork (400×586) inset at (20, 42).
+            image = Image.new("RGBA", (439, 670), (0, 0, 0, 0))
             draw = ImageDraw.Draw(image)
+            draw.rectangle((20, 42, 419, 627), fill=(40, 42, 48, 255))
             draw.rounded_rectangle(
-                (212, 518, 227, 544), radius=7, outline=(250, 242, 228), width=3
+                (212, 518, 227, 544),
+                radius=7,
+                outline=(250, 242, 228, 255),
+                width=3,
             )
             image.save(target, format="PNG")
 
@@ -773,22 +779,20 @@ class UiTests(unittest.TestCase):
         self.assertIsNone(missing)
 
     @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
-    def test_thumbnail_rgba_keeps_transparency(self):
+    def test_fit_artwork_rgba_keeps_transparency_and_scales_to_box(self):
         from PIL import Image
 
         image = Image.new("RGBA", (439, 670), (0, 0, 255, 0))
-        image.paste(Image.new("RGBA", (180, 300), (240, 200, 120, 255)), (130, 250))
-        thumb = trial_images._thumbnail_rgba(image, (146, 223))
-        self.assertEqual(thumb.mode, "RGBA")
-        width, height = thumb.size
-        self.assertLessEqual(width, 146)
-        self.assertLessEqual(height, 223)
-        self.assertEqual(thumb.getpixel((2, 2))[3], 0)
-        middle = height // 2
-        self.assertEqual(thumb.getpixel((width // 2, middle))[3], 255)
-        alphas = [thumb.getpixel((x, middle))[3] for x in range(width)]
-        self.assertIn(0, alphas)
-        self.assertIn(255, alphas)
+        image.paste(Image.new("RGBA", (400, 586), (240, 200, 120, 255)), (20, 42))
+        fitted = trial_images.fit_artwork_rgba(image, (146, 214))
+        self.assertEqual(fitted.mode, "RGBA")
+        self.assertEqual(fitted.size, (146, 214))
+        self.assertEqual(fitted.getchannel("A").getbbox(), (0, 0, 146, 214))
+        corner = fitted.getpixel((0, 0))
+        self.assertEqual(corner[3], 255)
+        # Premultiplied scaling keeps the card colour, not the hidden blue RGB.
+        self.assertGreater(corner[0], 180)
+        self.assertGreater(corner[2], 80)
 
     def test_summary_tab_shows_totals_progress_and_events(self):
         hairpin = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
@@ -848,11 +852,11 @@ class UiTests(unittest.TestCase):
 
     def test_summary_image_size_clamps_to_row_width(self):
         size = ui.App._summary_image_size
-        self.assertEqual(size(910, 5), (150, 229))
-        self.assertEqual(size(620, 5), (92, 140))
-        self.assertEqual(size(1550, 5), (220, 336))
-        self.assertEqual(size(910, 2), (220, 336))
-        self.assertEqual(size(100, 5), (84, 128))
+        self.assertEqual(size(910, 5), (150, 220))
+        self.assertEqual(size(620, 5), (92, 135))
+        self.assertEqual(size(1550, 5), (220, 322))
+        self.assertEqual(size(910, 2), (220, 322))
+        self.assertEqual(size(100, 5), (84, 123))
 
     @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
     def test_summary_trial_cards_sit_in_one_horizontal_row(self):
