@@ -446,9 +446,12 @@ def compose_score(image: Any, points: int) -> Any:
     The printed cream “0” is detected per image, erased by inpainting the
     photo around it, and ``points`` is drawn in its place as cream monoline
     stroke digits matching the glyph’s slashed style — directly on the photo,
-    no capsule or font file.  ``points <= 0`` (or an artwork without a
-    detectable score glyph) returns the image unchanged — the art already
-    shows “0”.
+    no capsule or font file.  The artwork’s transparency is preserved: the
+    MetaForge cards are RGBA with transparent cut-outs (and arbitrary RGB
+    hidden under fully transparent pixels, which is blanked before detection
+    and restored as transparency on the result).  ``points <= 0`` (or an
+    artwork without a detectable score glyph) returns the image unchanged —
+    the art already shows “0”.
     """
     try:
         value = int(points)
@@ -460,15 +463,20 @@ def compose_score(image: Any, points: int) -> Any:
         from PIL import Image  # noqa: F401
     except Exception:  # noqa: BLE001
         return image
-    box = find_score_box(image)
+    rgba = image if image.mode == "RGBA" else image.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    working = rgba.convert("RGB")
+    # Blank the junk RGB hidden under transparent pixels so glyph detection
+    # and the photo repair never see it.
+    working.paste((0, 0, 0), mask=alpha.point(lambda value: 255 if value < 8 else 0))
+    box = find_score_box(working)
     if box is None:
         return image
     x0, y0, x1, y1 = box
-    rgb = image.convert("RGB")
-    mask = _score_glyph_mask(rgb, box)
+    mask = _score_glyph_mask(working, box)
     if mask.getbbox() is None:
         return image
-    pixels = rgb.load()
+    pixels = working.load()
     glyph_pixels = [
         pixels[x, y]
         for y in range(y0, y1 + 1)
@@ -482,17 +490,32 @@ def compose_score(image: Any, points: int) -> Any:
         )
     else:
         fill = SCORE_FILL_FALLBACK
-    _inpaint_masked(rgb, mask)
+    _inpaint_masked(working, mask)
     glyph_height = y1 - y0 + 1
     digits = render_score_digits(str(value), glyph_height, fill)
     centre_x = (x0 + x1 + 1) / 2
     centre_y = (y0 + y1 + 1) / 2
     left = int(round(centre_x - digits.width / 2))
     top = int(round(centre_y - digits.height / 2))
-    rgb.paste(digits, (left, top), digits)
+    working.paste(digits, (left, top), digits)
     if image.mode == "RGBA":
-        return rgb.convert("RGBA")
-    return rgb
+        working.putalpha(alpha)
+        return working
+    return working
+
+
+def _thumbnail_rgba(image: Any, size: tuple[int, int]) -> Any:
+    """Downscale an RGBA image to at most ``size`` without alpha-edge halos.
+
+    Pillow resizes non-premultiplied RGBA channels independently, which drags
+    the arbitrary RGB hidden under transparent pixels into visible edges; going
+    through premultiplied ``RGBa`` avoids those dark or coloured fringes.
+    """
+    from PIL import Image
+
+    premultiplied = image.convert("RGBa")
+    premultiplied.thumbnail((int(size[0]), int(size[1])), Image.LANCZOS)
+    return premultiplied.convert("RGBA")
 
 
 class PhotoCache:
@@ -524,8 +547,7 @@ class PhotoCache:
             return None
         try:
             with Image.open(path) as image:
-                converted = image.convert("RGBA")
-                converted.thumbnail((key[1], key[2]), Image.LANCZOS)
+                converted = _thumbnail_rgba(image.convert("RGBA"), (key[1], key[2]))
                 photo = ImageTk.PhotoImage(converted)
         except Exception:  # noqa: BLE001
             return None
@@ -552,9 +574,8 @@ class PhotoCache:
             return None
         try:
             with Image.open(path) as source:
-                image = source.convert("RGBA")
-                image = compose_score(image, points)
-                image.thumbnail((key[2], key[3]), Image.LANCZOS)
+                image = compose_score(source.convert("RGBA"), points)
+                image = _thumbnail_rgba(image, (key[2], key[3]))
                 photo = ImageTk.PhotoImage(image)
         except Exception:  # noqa: BLE001
             return None

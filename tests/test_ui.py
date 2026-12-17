@@ -772,6 +772,24 @@ class UiTests(unittest.TestCase):
         )
         self.assertIsNone(missing)
 
+    @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
+    def test_thumbnail_rgba_keeps_transparency(self):
+        from PIL import Image
+
+        image = Image.new("RGBA", (439, 670), (0, 0, 255, 0))
+        image.paste(Image.new("RGBA", (180, 300), (240, 200, 120, 255)), (130, 250))
+        thumb = trial_images._thumbnail_rgba(image, (146, 223))
+        self.assertEqual(thumb.mode, "RGBA")
+        width, height = thumb.size
+        self.assertLessEqual(width, 146)
+        self.assertLessEqual(height, 223)
+        self.assertEqual(thumb.getpixel((2, 2))[3], 0)
+        middle = height // 2
+        self.assertEqual(thumb.getpixel((width // 2, middle))[3], 255)
+        alphas = [thumb.getpixel((x, middle))[3] for x in range(width)]
+        self.assertIn(0, alphas)
+        self.assertIn(255, alphas)
+
     def test_summary_tab_shows_totals_progress_and_events(self):
         hairpin = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
         bastion = next(t for t in self.app._trials_feed.active if t.trial_id == "bastion")

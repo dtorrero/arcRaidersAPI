@@ -435,6 +435,36 @@ class TrialImageTests(unittest.TestCase):
         self.assertEqual(trial_images.compose_score(plain, 1750).tobytes(), before)
 
     @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
+    def test_compose_score_preserves_transparency_and_ignores_hidden_rgb(self):
+        from PIL import Image, ImageDraw
+
+        image = Image.new("RGBA", (439, 670), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((40, 300, 400, 620), fill=(40, 42, 48, 255))
+        draw.rounded_rectangle(
+            (212, 518, 227, 544), radius=7, outline=(250, 242, 228, 255), width=3
+        )
+        # Junk RGB hidden under fully transparent pixels, like the WebP cards.
+        pixels = image.load()
+        for y in range(0, 120):
+            for x in range(0, 439):
+                pixels[x, y] = (0, 0, 255, 0)
+        alpha = image.getchannel("A")
+        scored = trial_images.compose_score(image, 1750)
+        self.assertEqual(scored.mode, "RGBA")
+        self.assertEqual(scored.getchannel("A").tobytes(), alpha.tobytes())
+        result = scored.load()
+        self.assertEqual(result[10, 10], (0, 0, 0, 0))
+        rgb = scored.convert("RGB").load()
+        cream = [
+            (x, y)
+            for x in range(180, 262)
+            for y in range(514, 549)
+            if rgb[x, y][0] > 235 and rgb[x, y][1] > 225 and rgb[x, y][2] > 205
+        ]
+        self.assertGreater(len(cream), 300)
+
+    @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
     def test_render_score_digits_draws_every_digit_in_style(self):
         fill = (250, 242, 228)
         for char in "0123456789":
