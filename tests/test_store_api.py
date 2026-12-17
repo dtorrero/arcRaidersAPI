@@ -394,7 +394,7 @@ class TrialImageTests(unittest.TestCase):
         self.assertIsNone(trial_images.find_score_box(plain))
 
     @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
-    def test_compose_score_draws_capsule_and_respects_zero(self):
+    def test_compose_score_draws_digits_without_capsule(self):
         from PIL import Image, ImageDraw
 
         image = Image.new("RGBA", (439, 670), (40, 42, 48, 255))
@@ -405,29 +405,52 @@ class TrialImageTests(unittest.TestCase):
         original = image.tobytes()
         self.assertEqual(trial_images.compose_score(image, 0).tobytes(), original)
         scored = trial_images.compose_score(image, 1750)
+        self.assertEqual(scored.mode, "RGBA")
         self.assertNotEqual(scored.tobytes(), original)
         pixels = scored.convert("RGB").load()
+        # The erased glyph’s top-centre pixel (between the drawn digits) is
+        # photo background again — no cream capsule, no leftover ring.
+        self.assertLess(max(pixels[220, 520]), 100)
+        # Digits are drawn as cream strokes centred on the old glyph.
         cream = [
             (x, y)
-            for x in range(150, 300)
-            for y in range(495, 570)
+            for x in range(180, 262)
+            for y in range(514, 549)
             if pixels[x, y][0] > 235 and pixels[x, y][1] > 225 and pixels[x, y][2] > 205
         ]
-        self.assertGreater(len(cream), 400)
+        self.assertGreater(len(cream), 300)
         xs = [point[0] for point in cream]
-        ys = [point[1] for point in cream]
-        mid_x = (min(xs) + max(xs)) // 2
-        mid_y = (min(ys) + max(ys)) // 2
+        self.assertLessEqual(abs((min(xs) + max(xs)) // 2 - 220), 2)
+        # Most of the digit area stays photo background — a capsule would
+        # have filled the whole rectangle with cream.
         dark_inside = sum(
             1
-            for x in range(mid_x - 28, mid_x + 28)
-            for y in range(mid_y - 12, mid_y + 12)
+            for x in range(180, 262)
+            for y in range(514, 549)
             if max(pixels[x, y]) < 90
         )
-        self.assertGreater(dark_inside, 20)
+        self.assertGreater(dark_inside, 800)
         plain = Image.new("RGBA", (200, 300), (40, 42, 48, 255))
         before = plain.tobytes()
         self.assertEqual(trial_images.compose_score(plain, 1750).tobytes(), before)
+
+    @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
+    def test_render_score_digits_draws_every_digit_in_style(self):
+        fill = (250, 242, 228)
+        for char in "0123456789":
+            layer = trial_images.render_score_digits(char, 27, fill)
+            self.assertEqual(layer.size, (16, 27), char)
+            alpha = layer.getchannel("A")
+            self.assertIsNotNone(alpha.getbbox(), char)
+            opaque = sum(alpha.histogram()[129:])
+            self.assertGreater(opaque, 60, char)
+        text = trial_images.render_score_digits("1750", 27, fill)
+        self.assertEqual(text.size, (3 * 19 + 16, 27))
+        # The slashed zero has an open counter: its centre column keeps holes.
+        zero = trial_images.render_score_digits("0", 27, fill).getchannel("A")
+        self.assertLess(sum(1 for x in range(16) if zero.getpixel((x, 13)) > 128), 16)
+        scaled = trial_images.render_score_digits("12", 54, fill)
+        self.assertEqual(scaled.size, ((19 + 16) * 2, 54))
 
     def test_photo_cache_returns_none_for_missing_files(self):
         cache = trial_images.PhotoCache(self.directory)

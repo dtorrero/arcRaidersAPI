@@ -8,6 +8,7 @@ without Pillow everything else keeps working and the UI falls back to text.
 from __future__ import annotations
 
 import hashlib
+import math
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -84,19 +85,15 @@ SCORE_MIN_HEIGHT = 16
 SCORE_MAX_HEIGHT = 44
 SCORE_MIN_PIXELS = 40
 SCORE_FILL_FALLBACK = (250, 242, 228)
-SCORE_TEXT_FILL = (26, 23, 22)
-SCORE_FONT_CANDIDATES = (
-    "/usr/share/fonts/TTF/DejaVuSansCondensed-Bold.ttf",
-    "/usr/share/fonts/dejavu/DejaVuSansCondensed-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "C:/Windows/Fonts/arialbd.ttf",
-    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-    "/Library/Fonts/Arial Bold.ttf",
-)
+# The artwork’s printed “0” is a cream monoline slashed zero drawn in a 16×27
+# cell (thick rounded strokes, ~4 px thick, rounded caps/joins).  Scores are
+# rendered as the same stroke-built digits so they sit directly on the photo
+# once the printed glyph has been erased — no capsule, no font file.
+SCORE_GLYPH_WIDTH = 16
+SCORE_GLYPH_HEIGHT = 27
+SCORE_DIGIT_ADVANCE = 19
+SCORE_DIGIT_STROKE = 4.0
+SCORE_DIGIT_SUPERSAMPLE = 8
 
 
 def _is_cream(colour: tuple[int, int, int]) -> bool:
@@ -163,32 +160,295 @@ def find_score_box(image: Any) -> tuple[int, int, int, int] | None:
     return best[1] if best is not None else None
 
 
-def find_score_font(size: int) -> Any | None:
-    """Best-effort bold condensed font used to draw the score digits."""
-    try:
-        from PIL import ImageFont
-    except Exception:  # noqa: BLE001
-        return None
-    for candidate in SCORE_FONT_CANDIDATES:
-        if not Path(candidate).exists():
-            continue
-        try:
-            return ImageFont.truetype(candidate, size)
-        except Exception:  # noqa: BLE001
-            continue
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
-    except Exception:  # noqa: BLE001
-        return None
+def _arc_points(
+    cx: float, cy: float, rx: float, ry: float, start: float, end: float, steps: int = 48
+) -> list[tuple[float, float]]:
+    """Sample an ellipse arc; angles in degrees, 0 = east, 90 = south."""
+    points: list[tuple[float, float]] = []
+    for index in range(steps + 1):
+        angle = math.radians(start + (end - start) * index / steps)
+        points.append((cx + rx * math.cos(angle), cy + ry * math.sin(angle)))
+    return points
+
+
+def _bezier_points(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    p3: tuple[float, float],
+    steps: int = 40,
+) -> list[tuple[float, float]]:
+    points: list[tuple[float, float]] = []
+    for index in range(steps + 1):
+        u = index / steps
+        a = (1 - u) ** 3
+        b = 3 * (1 - u) ** 2 * u
+        c = 3 * (1 - u) * u * u
+        d = u ** 3
+        points.append(
+            (
+                a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
+                a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
+            )
+        )
+    return points
+
+
+def _rounded_rect_points(
+    x0: float, y0: float, x1: float, y1: float, radius: float, steps: int = 12
+) -> list[tuple[float, float]]:
+    """Closed centre-line loop of a rounded rectangle."""
+    return (
+        _arc_points(x1 - radius, y0 + radius, radius, radius, -90, 0, steps)
+        + _arc_points(x1 - radius, y1 - radius, radius, radius, 0, 90, steps)
+        + _arc_points(x0 + radius, y1 - radius, radius, radius, 90, 180, steps)
+        + _arc_points(x0 + radius, y0 + radius, radius, radius, 180, 270, steps)
+        + _arc_points(x1 - radius, y0 + radius, radius, radius, -90, 0, 4)
+    )
+
+
+def _digit_strokes(
+    char: str, stroke: float = SCORE_DIGIT_STROKE
+) -> list[tuple[list[tuple[float, float]], float]]:
+    """Centre-line strokes for one digit in the artwork’s 16×27 glyph cell."""
+    half = stroke / 2
+    top = 3.0
+    bottom = 24.2
+    if char == "0":
+        ring = _rounded_rect_points(half, half, 16 - half, 27 - half, 6 - half)
+        slash = [(5.0, 20.6), (11.0, 6.2)]
+        return [(ring, stroke), (slash, stroke * 0.9)]
+    if char == "1":
+        return [([(9.2, top), (9.2, bottom)], stroke), ([(4.4, 8.8), (9.2, top + 0.2)], stroke)]
+    if char == "2":
+        return [
+            (_arc_points(8, 7.3, 4.75, 4.75, 180, 360), stroke),
+            ([(12.75, 7.3), (3.45, 23.6)], stroke),
+            ([(3.45, 23.6), (13.1, 23.6)], stroke),
+        ]
+    if char == "3":
+        return [
+            ([(3.4, 3.5), (12.4, 3.5), (7.6, 11.6)], stroke),
+            (_arc_points(7.9, 17.4, 5.3, 5.9, -90, 140), stroke),
+        ]
+    if char == "4":
+        return [
+            ([(11.2, top), (11.2, bottom)], stroke),
+            ([(2.7, 17.0), (13.4, 17.0)], stroke),
+            ([(11.2, top + 0.2), (2.7, 17.0)], stroke),
+        ]
+    if char == "5":
+        return [
+            ([(12.3, 3.5), (4.1, 3.5), (4.1, 11.3), (7.6, 11.3)], stroke),
+            (_arc_points(7.6, 17.3, 5.4, 6.0, -90, 140), stroke),
+        ]
+    if char == "6":
+        lead = _bezier_points((11.9, 3.2), (7.6, 4.6), (3.7, 8.6), (3.3, 14.45))
+        return [(lead + _arc_points(8.0, 17.4, 5.4, 5.9, -150, 180), stroke)]
+    if char == "7":
+        return [([(3.2, 3.5), (13.0, 3.5), (5.6, 24.4)], stroke)]
+    if char == "8":
+        return [
+            (_arc_points(8, 8.1, 4.55, 5.35, -90, 270), stroke),
+            (_arc_points(8, 18.7, 5.35, 5.85, -90, 270), stroke),
+        ]
+    if char == "9":
+        loop = _arc_points(8, 9.1, 5.3, 5.9, 150, 390)
+        tail = _bezier_points((12.6, 12.3), (12.5, 18.5), (10.0, 23.8), (4.0, 23.6))
+        return [(loop + tail, stroke)]
+    return []
+
+
+def render_score_digits(
+    text: str, height: int, fill: tuple[int, int, int]
+) -> Any:
+    """Render ``text`` as monoline digits matching the artwork’s printed “0”.
+
+    Returns a transparent RGBA image ``height`` pixels tall (the detected glyph
+    height) and as wide as the digits need; strokes are supersampled and
+    downscaled for smooth rounded caps and joins.
+    """
+    from PIL import Image, ImageDraw
+
+    height = max(SCORE_GLYPH_HEIGHT // 2, int(height))
+    scale = height / SCORE_GLYPH_HEIGHT
+    unit = scale * SCORE_DIGIT_SUPERSAMPLE
+    cell_width = max(1, (len(text) - 1) * SCORE_DIGIT_ADVANCE + SCORE_GLYPH_WIDTH)
+    canvas = Image.new(
+        "RGBA",
+        (
+            max(1, int(round(cell_width * unit))),
+            max(1, int(round(height * SCORE_DIGIT_SUPERSAMPLE))),
+        ),
+        (0, 0, 0, 0),
+    )
+    draw = ImageDraw.Draw(canvas)
+    colour = (int(fill[0]), int(fill[1]), int(fill[2]), 255)
+    for index, char in enumerate(text):
+        offset = index * SCORE_DIGIT_ADVANCE
+        for points, stroke in _digit_strokes(char):
+            if not points:
+                continue
+            path = [((offset + x) * unit, y * unit) for x, y in points]
+            width = max(1, int(round(stroke * unit)))
+            try:
+                draw.line(path, fill=colour, width=width, joint="curve")
+            except TypeError:  # Pillow without rounded joins
+                draw.line(path, fill=colour, width=width)
+            radius = stroke * unit / 2
+            for ex, ey in (path[0], path[-1]):
+                draw.ellipse((ex - radius, ey - radius, ex + radius, ey + radius), fill=colour)
+    return canvas.resize(
+        (max(1, int(round(cell_width * scale))), height), Image.LANCZOS
+    )
+
+
+def _score_glyph_mask(rgb: Any, box: tuple[int, int, int, int]) -> Any:
+    """Mask of the printed cream glyph (plus its antialiased halo)."""
+    from PIL import Image, ImageFilter
+
+    width, height = rgb.size
+    x0, y0, x1, y1 = box
+    pad = 2
+    left = max(0, x0 - pad)
+    right = min(width - 1, x1 + pad)
+    top = max(0, y0 - pad)
+    bottom = min(height - 1, y1 + pad)
+    pixels = rgb.load()
+    mask = Image.new("L", (width, height), 0)
+    mask_pixels = mask.load()
+
+    def halo(colour: tuple[int, int, int]) -> bool:
+        red, green, blue = colour
+        return red > 150 and green > 140 and blue > 115 and (red - blue) >= 4
+
+    stack: list[tuple[int, int]] = []
+    for y in range(top, bottom + 1):
+        for x in range(left, right + 1):
+            if _is_cream(pixels[x, y]):
+                mask_pixels[x, y] = 255
+                stack.append((x, y))
+    if not stack:
+        # A repainted card with a softer glyph: seed from any halo pixel.
+        for y in range(top, bottom + 1):
+            for x in range(left, right + 1):
+                if halo(pixels[x, y]):
+                    mask_pixels[x, y] = 255
+                    stack.append((x, y))
+    while stack:
+        cx, cy = stack.pop()
+        for nx, ny in (
+            (cx + 1, cy),
+            (cx - 1, cy),
+            (cx, cy + 1),
+            (cx, cy - 1),
+            (cx + 1, cy + 1),
+            (cx - 1, cy - 1),
+            (cx + 1, cy - 1),
+            (cx - 1, cy + 1),
+        ):
+            if nx < left or nx > right or ny < top or ny > bottom:
+                continue
+            if mask_pixels[nx, ny]:
+                continue
+            if halo(pixels[nx, ny]):
+                mask_pixels[nx, ny] = 255
+                stack.append((nx, ny))
+    return mask.filter(ImageFilter.MaxFilter(3))
+
+
+def _inpaint_masked(rgb: Any, mask: Any) -> None:
+    """Fill masked pixels in ``rgb`` from the photo around them.
+
+    Each masked run is interpolated between the unmasked pixels on either
+    side, once per row and once per column; the two passes are averaged and a
+    light blur is applied to the filled pixels only, so the repair blends into
+    the surrounding photo without touching the rest of the image.
+    """
+    from PIL import ImageFilter
+
+    bounds = mask.getbbox()
+    if bounds is None:
+        return
+    mx0, my0, mx1, my1 = bounds
+    width, height = rgb.size
+    source = rgb.copy()
+    src = source.load()
+    mask_pixels = mask.load()
+    horizontal: dict[tuple[int, int], tuple[int, int, int]] = {}
+    for y in range(my0, my1):
+        x = mx0
+        while x < mx1:
+            if not mask_pixels[x, y]:
+                x += 1
+                continue
+            start = x
+            while x < mx1 and mask_pixels[x, y]:
+                x += 1
+            end = x
+            left_colour = src[start - 1, y] if start > 0 else None
+            right_colour = src[end, y] if end < width else None
+            if left_colour is None and right_colour is None:
+                continue
+            for px in range(start, end):
+                if left_colour is not None and right_colour is not None:
+                    ratio = (px - start + 1) / (end - start + 1)
+                    horizontal[(px, y)] = tuple(
+                        int(left_colour[i] * (1 - ratio) + right_colour[i] * ratio)
+                        for i in range(3)
+                    )
+                else:
+                    horizontal[(px, y)] = (
+                        left_colour if left_colour is not None else right_colour
+                    )
+    vertical: dict[tuple[int, int], tuple[int, int, int]] = {}
+    for x in range(mx0, mx1):
+        y = my0
+        while y < my1:
+            if not mask_pixels[x, y]:
+                y += 1
+                continue
+            start = y
+            while y < my1 and mask_pixels[x, y]:
+                y += 1
+            end = y
+            above_colour = src[x, start - 1] if start > 0 else None
+            below_colour = src[x, end] if end < height else None
+            if above_colour is None and below_colour is None:
+                continue
+            for py in range(start, end):
+                if above_colour is not None and below_colour is not None:
+                    ratio = (py - start + 1) / (end - start + 1)
+                    vertical[(x, py)] = tuple(
+                        int(above_colour[i] * (1 - ratio) + below_colour[i] * ratio)
+                        for i in range(3)
+                    )
+                else:
+                    vertical[(x, py)] = (
+                        above_colour if above_colour is not None else below_colour
+                    )
+    target = rgb.load()
+    for key, colour in horizontal.items():
+        other = vertical.get(key)
+        if other is not None:
+            colour = tuple((colour[i] + other[i]) // 2 for i in range(3))
+        target[key] = colour
+    for key, colour in vertical.items():
+        if key not in horizontal:
+            target[key] = colour
+    soft = rgb.filter(ImageFilter.GaussianBlur(0.8))
+    rgb.paste(soft, (0, 0), mask)
 
 
 def compose_score(image: Any, points: int) -> Any:
-    """Return ``image`` with ``points`` drawn over the artwork’s score glyph.
+    """Return ``image`` with ``points`` drawn where the artwork prints “0”.
 
-    ``points <= 0`` (or an artwork without a detectable score glyph) returns
-    the image unchanged — the art already shows “0”.
+    The printed cream “0” is detected per image, erased by inpainting the
+    photo around it, and ``points`` is drawn in its place as cream monoline
+    stroke digits matching the glyph’s slashed style — directly on the photo,
+    no capsule or font file.  ``points <= 0`` (or an artwork without a
+    detectable score glyph) returns the image unchanged — the art already
+    shows “0”.
     """
     try:
         value = int(points)
@@ -197,22 +457,23 @@ def compose_score(image: Any, points: int) -> Any:
     if value <= 0:
         return image
     try:
-        from PIL import ImageDraw
+        from PIL import Image  # noqa: F401
     except Exception:  # noqa: BLE001
         return image
     box = find_score_box(image)
     if box is None:
         return image
     x0, y0, x1, y1 = box
-    centre_x = (x0 + x1) / 2
-    centre_y = (y0 + y1) / 2
     rgb = image.convert("RGB")
-    rgb_pixels = rgb.load()
+    mask = _score_glyph_mask(rgb, box)
+    if mask.getbbox() is None:
+        return image
+    pixels = rgb.load()
     glyph_pixels = [
-        rgb_pixels[x, y]
+        pixels[x, y]
         for y in range(y0, y1 + 1)
         for x in range(x0, x1 + 1)
-        if rgb_pixels[x, y][0] > 205 and rgb_pixels[x, y][2] > 170
+        if pixels[x, y][0] > 205 and pixels[x, y][2] > 170
     ]
     if glyph_pixels:
         fill = tuple(
@@ -221,39 +482,17 @@ def compose_score(image: Any, points: int) -> Any:
         )
     else:
         fill = SCORE_FILL_FALLBACK
+    _inpaint_masked(rgb, mask)
     glyph_height = y1 - y0 + 1
-    font_size = max(10, int(round(glyph_height * 0.86)))
-    font = find_score_font(font_size)
-    if font is None:
-        return image
-    text = str(value)
-    working = image.copy()
-    draw = ImageDraw.Draw(working)
-    try:
-        text_box = draw.textbbox((0, 0), text, font=font)
-        text_width = text_box[2] - text_box[0]
-        text_height = text_box[3] - text_box[1]
-    except Exception:  # noqa: BLE001
-        text_width = int(font_size * 0.6 * len(text))
-        text_height = font_size
-    pad_x = max(6, int(glyph_height * 0.3))
-    pad_y = max(4, int(glyph_height * 0.18))
-    capsule_width = max(text_width + pad_x * 2, (x1 - x0 + 1) + 8)
-    capsule_height = max(text_height + pad_y * 2, glyph_height + 4)
-    left = centre_x - capsule_width / 2
-    top = centre_y - capsule_height / 2
-    draw.rounded_rectangle(
-        (left, top, left + capsule_width, top + capsule_height),
-        radius=capsule_height / 2,
-        fill=fill,
-    )
-    try:
-        draw.text(
-            (centre_x, centre_y), text, font=font, fill=SCORE_TEXT_FILL, anchor="mm"
-        )
-    except Exception:  # noqa: BLE001
-        draw.text((left + pad_x, top + pad_y), text, font=font, fill=SCORE_TEXT_FILL)
-    return working
+    digits = render_score_digits(str(value), glyph_height, fill)
+    centre_x = (x0 + x1 + 1) / 2
+    centre_y = (y0 + y1 + 1) / 2
+    left = int(round(centre_x - digits.width / 2))
+    top = int(round(centre_y - digits.height / 2))
+    rgb.paste(digits, (left, top), digits)
+    if image.mode == "RGBA":
+        return rgb.convert("RGBA")
+    return rgb
 
 
 class PhotoCache:
