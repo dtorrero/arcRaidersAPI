@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import queue
+import re
 import threading
 import tkinter as tk
 import webbrowser
@@ -33,6 +34,14 @@ COLORS = {
 }
 
 TAB_NAMES = ("live", "schedule", "saved", "trials", "summary")
+
+# Summary tab: trial cards sit in one horizontal row; each card spends 20 px
+# on card padding and 12 px on grid padx around its artwork.
+SUMMARY_CARD_OVERHEAD = 32
+SUMMARY_IMAGE_MIN_WIDTH = 84
+SUMMARY_IMAGE_MAX_WIDTH = 220
+SUMMARY_IMAGE_ASPECT = 670 / 439
+SUMMARY_RESIZE_DELAY_MS = 150
 
 
 def badge_style(kind: str) -> str:
@@ -543,6 +552,9 @@ class App(tk.Tk):
         self._trial_weeks: list[core.TrialWeek] = []
         self._trial_week_var = tk.StringVar()
         self._summary_image_labels: dict[str, ttk.Label] = {}
+        self._summary_grid: ttk.Frame | None = None
+        self._summary_rendered_width = 0
+        self._summary_resize_job: str | None = None
         self._filters = core.Filters.from_dict(self._state["filters"])
         stored_region = self._state.get("region")
         self._region = stored_region if stored_region in core.REGIONS else core.guess_region()
@@ -594,6 +606,17 @@ class App(tk.Tk):
 
         if autostart:
             self.after(50, self._startup)
+
+    def destroy(self) -> None:
+        for attribute in ("_summary_resize_job", "_search_job"):
+            job = getattr(self, attribute, None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except (tk.TclError, ValueError):
+                    pass
+                setattr(self, attribute, None)
+        super().destroy()
 
 
     # ------------------------------------------------------------------ setup
@@ -859,6 +882,9 @@ class App(tk.Tk):
         self._saved_body = self._saved_scroll.body
         self._trials_body = self._trials_scroll.body
         self._summary_body = self._summary_scroll.body
+        self._summary_scroll.canvas.bind(
+            "<Configure>", self._on_summary_canvas_configure, add="+"
+        )
         self._notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     def _install_mousewheel(self) -> None:
@@ -2059,11 +2085,65 @@ class App(tk.Tk):
             f"({progress.remaining:,} to go)"
         )
 
+    @staticmethod
+    def _summary_image_size(available: int, count: int) -> tuple[int, int]:
+        """Artwork size (w, h) that fits ``count`` cards in one row of ``available`` px."""
+        count = max(1, int(count))
+        usable = int(available) - SUMMARY_CARD_OVERHEAD * count
+        width = max(
+            SUMMARY_IMAGE_MIN_WIDTH,
+            min(SUMMARY_IMAGE_MAX_WIDTH, int(usable / count)),
+        )
+        height = int(round(width * SUMMARY_IMAGE_ASPECT))
+        return width, height
+
+    def _summary_available_width(self) -> int:
+        """Width of the Summary tab’s content area (with a sane pre-map fallback)."""
+        try:
+            canvas_width = int(self._summary_scroll.canvas.winfo_width())
+        except tk.TclError:
+            canvas_width = 1
+        if canvas_width > 40:
+            return canvas_width - 4
+        try:
+            notebook_width = int(self._notebook.winfo_width())
+        except tk.TclError:
+            notebook_width = 0
+        if notebook_width > 200:
+            return notebook_width - 20
+        return 900
+
+    def _on_summary_canvas_configure(self, event: Any) -> None:
+        if self._current_tab != "summary":
+            return
+        if abs(int(event.width) - 4 - self._summary_rendered_width) < 16:
+            return
+        if self._summary_resize_job is not None:
+            try:
+                self.after_cancel(self._summary_resize_job)
+            except (tk.TclError, ValueError):
+                pass
+        self._summary_resize_job = self.after(
+            SUMMARY_RESIZE_DELAY_MS, self._apply_summary_resize
+        )
+
+    def _apply_summary_resize(self) -> None:
+        self._summary_resize_job = None
+        if self._current_tab == "summary":
+            self._render_summary()
+
     def _render_summary(self) -> None:
         body = self._summary_body
+        if self._summary_resize_job is not None:
+            try:
+                self.after_cancel(self._summary_resize_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._summary_resize_job = None
         self._clear_children(body)
         self._tick_updaters["summary"] = []
         self._summary_image_labels = {}
+        self._summary_grid = None
         now = self._now()
         header = ttk.Frame(body, padding=(10, 8, 10, 2))
         header.pack(fill="x")
@@ -2113,26 +2193,40 @@ class App(tk.Tk):
                 text="⚠ " + self._trials_error + " — showing the last good data",
                 style="Error.TLabel",
             ).pack(anchor="w", padx=10, pady=(2, 0))
+        available = self._summary_available_width()
+        image_size = self._summary_image_size(available, len(trials))
+        self._summary_rendered_width = available
         grid = ttk.Frame(body, style="Bg.TFrame")
         grid.pack(fill="x", padx=2, pady=(6, 8))
-        columns = 3
-        for column in range(columns):
+        self._summary_grid = grid
+        for column in range(len(trials)):
             grid.columnconfigure(column, weight=1, uniform="summary")
         for index, trial in enumerate(trials):
-            row, column = divmod(index, columns)
-            self._build_summary_card(grid, trial, now).grid(
-                row=row, column=column, sticky="n", padx=6, pady=6
+            self._build_summary_card(grid, trial, now, image_size).grid(
+                row=0, column=index, sticky="n", padx=6, pady=6
             )
 
+    @staticmethod
+    def _spaced_type(kind: str) -> str:
+        """“DamageWhileStandingOnArc” → “Damage While Standing On Arc” (wraps in narrow cards)."""
+        return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", kind)
+
     def _build_summary_card(
-        self, parent: tk.Misc, trial: core.Trial, now: datetime
+        self,
+        parent: tk.Misc,
+        trial: core.Trial,
+        now: datetime,
+        image_size: tuple[int, int] = (190, 290),
     ) -> ttk.Frame:
         card = ttk.Frame(parent, style="Card.TFrame", padding=(10, 10))
         card.columnconfigure(0, weight=1)
         points = int(self._trial_points.get(trial.id, 0))
         progress = core.trial_progress(points, trial.milestones)
+        image_width, image_height = image_size
 
-        photo = self._photo_cache.get_scored(trial.image_url, (190, 290), points)
+        photo = self._photo_cache.get_scored(
+            trial.image_url, (image_width, image_height), points
+        )
         if photo is not None:
             image_label = ttk.Label(
                 card, image=photo, style="Card.TLabel", cursor="hand2"
@@ -2152,16 +2246,20 @@ class App(tk.Tk):
             text=trial.name,
             style="CardTitle.TLabel",
             justify="left",
-            wraplength=190,
+            wraplength=image_width,
         ).pack(anchor="w", pady=(8, 0))
         meta_parts: list[str] = []
         if trial.type:
-            meta_parts.append(trial.type)
+            meta_parts.append(self._spaced_type(trial.type))
         if trial.multiplier is not None:
             meta_parts.append(f"×{trial.multiplier:g}")
         if meta_parts:
             ttk.Label(
-                card, text=" · ".join(meta_parts), style="CardMuted.TLabel"
+                card,
+                text=" · ".join(meta_parts),
+                style="CardMuted.TLabel",
+                justify="left",
+                wraplength=image_width,
             ).pack(anchor="w", pady=(2, 0))
         if progress.target is not None:
             ttk.Progressbar(
@@ -2169,14 +2267,14 @@ class App(tk.Tk):
                 style="Live.Horizontal.TProgressbar",
                 maximum=progress.target,
                 value=min(progress.points, progress.target),
-                length=170,
+                length=max(60, image_width - 20),
             ).pack(anchor="w", fill="x", pady=(6, 0))
         ttk.Label(
             card,
             text=self._compact_progress_text(progress),
             style="CardMuted.TLabel",
             justify="left",
-            wraplength=190,
+            wraplength=image_width,
         ).pack(anchor="w", pady=(4, 0))
         events = core.trial_events(self._trial_links, trial.id)
         events_text = (

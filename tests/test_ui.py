@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -211,6 +212,27 @@ class UiTests(unittest.TestCase):
                 sequence, x=x - target.winfo_rootx(), y=y - target.winfo_rooty()
             )
         self.app.update()
+
+    @staticmethod
+    def _pump(widget: tk.Misc, seconds: float) -> None:
+        """Run the event loop for ``seconds`` so delayed ``after`` jobs fire."""
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            widget.update()
+            time.sleep(0.01)
+
+    def _write_trial_images(self, payload: dict, directory: Path) -> None:
+        from PIL import Image, ImageDraw
+
+        for trial in payload["weeks"][0]["trials"]:
+            target = trial_images.cache_file(trial["image_url"], directory)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            image = Image.new("RGB", (439, 670), (40, 42, 48))
+            draw = ImageDraw.Draw(image)
+            draw.rounded_rectangle(
+                (212, 518, 227, 544), radius=7, outline=(250, 242, 228), width=3
+            )
+            image.save(target, format="PNG")
 
     # ------------------------------------------------------------- tests
 
@@ -767,6 +789,7 @@ class UiTests(unittest.TestCase):
         self.assertIn("4 of 6 goals reached", joined)
         self.assertIn("Damage ARC using Hairpin", joined)
         self.assertIn("Ride a Bastion", joined)
+        self.assertIn("Damage While Standing On Arc · ×3", joined)
         self.assertIn("1,500 pts · next goal 2,000 (500 to go)", joined)
         self.assertIn("3,200 pts · all goals ✓", joined)
         self.assertIn("1 event planned", joined)
@@ -804,6 +827,74 @@ class UiTests(unittest.TestCase):
         dialog._cancel()
         self.app.update()
         self.assertEqual(self._dialogs(), [])
+
+    def test_summary_image_size_clamps_to_row_width(self):
+        size = ui.App._summary_image_size
+        self.assertEqual(size(910, 5), (150, 229))
+        self.assertEqual(size(620, 5), (92, 140))
+        self.assertEqual(size(1550, 5), (220, 336))
+        self.assertEqual(size(910, 2), (220, 336))
+        self.assertEqual(size(100, 5), (84, 128))
+
+    @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
+    def test_summary_trial_cards_sit_in_one_horizontal_row(self):
+        payload = self._make_trials_payload()
+        active = payload["weeks"][0]["trials"]
+        base = dict(active[0])
+        for suffix in ("third", "fourth", "fifth"):
+            clone = dict(base)
+            clone["trial_id"] = f"{base['trial_id']}-{suffix}"
+            clone["id"] = f"weekly-trial:{clone['trial_id']}:1:388774158"
+            clone["name"] = f"Extra trial {suffix}"
+            clone["image_url"] = f"https://static.example/{suffix}.webp"
+            active.append(clone)
+        directory = Path(self._config.name) / "trial-images"
+        self._write_trial_images(payload, directory)
+        self.app._photo_cache = trial_images.PhotoCache(directory)
+        self.app._on_fetch_done(self.payload, None, payload, None)
+        self.app.update()
+        trials = self.app._summary_trials(self.app._trials_feed)
+        self.assertEqual(len(trials), 5)
+        self.app.set_trial_points(trials[0].id, 1750)
+        self.app._notebook.select(4)
+        self._pump(self.app, 0.4)
+        self.assertEqual(self.app._current_tab, "summary")
+
+        def assert_single_row() -> int:
+            cards = self.app._summary_grid.winfo_children()
+            self.assertEqual(len(cards), 5)
+            infos = [card.grid_info() for card in cards]
+            self.assertEqual({int(info["row"]) for info in infos}, {0})
+            self.assertEqual([int(info["column"]) for info in infos], [0, 1, 2, 3, 4])
+            labels = [self.app._summary_image_labels[t.id] for t in trials]
+            self.assertTrue(all(label is not None for label in labels))
+            self.assertEqual(len({label.winfo_rooty() for label in labels}), 1)
+            lefts = [label.winfo_rootx() for label in labels]
+            self.assertEqual(lefts, sorted(lefts))
+            self.assertEqual(len(set(lefts)), 5)
+            widths = set()
+            for label in labels:
+                image_name = label.cget("image")
+                if isinstance(image_name, (tuple, list)):
+                    image_name = image_name[0]
+                image_name = str(image_name)
+                width = int(label.tk.call("image", "width", image_name))
+                height = int(label.tk.call("image", "height", image_name))
+                widths.add((width, height))
+            self.assertEqual(len(widths), 1)
+            expected_width, expected_height = ui.App._summary_image_size(
+                self.app._summary_rendered_width, 5
+            )
+            self.assertEqual(widths.pop(), (expected_width, expected_height))
+            return expected_width
+
+        first_width = assert_single_row()
+        first_available = self.app._summary_rendered_width
+        self.app.geometry("1024x800")
+        self._pump(self.app, 0.6)
+        self.assertLess(self.app._summary_rendered_width, first_available)
+        second_width = assert_single_row()
+        self.assertLess(second_width, first_width)
 
     def test_summary_tab_error_state_when_feed_missing(self):
         def failing(**kwargs):

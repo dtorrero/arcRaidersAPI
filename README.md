@@ -37,12 +37,14 @@ to each trial (and seeing the trials on each event card).
   a `⚑ Trial…` button to tick which weekly trials that slot is planned for,
   and shows attached trials as chips (`⚑ Damage ARC using Hairpin` +
   thumbnail).
-- **Summary tab** — this week’s 5 trials as artwork cards with your current
-  points drawn over the “0” printed in each card’s artwork (score glyph
-  detected per image, cream capsule + condensed bold digits), a progress bar
-  and compact progress text, planned-events count and a `Points: …` button
-  (clicking the artwork edits the score too). The header shows the window
-  countdown, total points and goals reached for the week.
+- **Summary tab** — this week’s 5 trials as artwork cards in one horizontal
+  row, with your current points drawn where each card’s artwork prints “0”
+  (score glyph detected per image, erased by inpainting the photo, replaced
+  by cream monoline digits in the same slashed style — no capsule, no font
+  file), a progress bar and compact progress text, planned-events count and
+  a `Points: …` button (clicking the artwork edits the score too). Artwork
+  size adapts to the window so all cards stay side by side. The header shows
+  the window countdown, total points and goals reached for the week.
 - **Filters** — free-text search (map or condition), time window (`Live now`,
   `Next 6 h`, `Next 12 h`, `Next 24 h`, `All upcoming`, `All (incl. ended)`),
   condition type (`All`/`Major`/`Minor`), multi-select **Maps**, multi-select
@@ -68,7 +70,7 @@ to each trial (and seeing the trials on each event card).
 
 ![Trials tab with a planned event](docs/screenshots/trials.png)
 
-![Summary tab with this week’s trials, totals and scores drawn over the artwork](docs/screenshots/summary.png)
+![Summary tab with this week’s trials in one row, totals and scores drawn directly on the artwork](docs/screenshots/summary.png)
 
 ## Requirements
 
@@ -209,10 +211,14 @@ towards the highest milestone plus the milestone status — e.g.
 one trial id (i.e. one week) and are stored as `"trial_points": { "<trial
 id>": 1500 }` in `state.json` (included in Export/Import JSON).
 
-The **Summary** tab shows this week’s trials as artwork cards with your score
-drawn where the artwork prints “0”: the cream score glyph is detected per
-image (its position differs between cards) and replaced by a cream capsule
-carrying your points in a condensed bold font matching the card’s palette;
+The **Summary** tab shows this week’s trials in a single horizontal row of
+artwork cards with your score drawn where the artwork prints “0”: the cream
+score glyph is detected per image (its position differs between cards),
+erased by inpainting the surrounding photo, and your points are drawn in its
+place as cream monoline stroke digits (slashed zero, thick rounded strokes)
+matching the printed glyph’s style — directly on the photo, without a
+capsule or any font file. The artwork size adapts to the window width so all
+five cards stay next to each other (re-rendered shortly after resizing);
 `points = 0` leaves the original “0”. Below the artwork each card shows the
 trial name, progress bar and compact progress, planned-events count and a
 `Points: …` button; the artwork itself is clickable to edit the score. The
