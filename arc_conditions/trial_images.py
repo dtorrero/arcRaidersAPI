@@ -210,52 +210,62 @@ def _rounded_rect_points(
 def _digit_strokes(
     char: str, stroke: float = SCORE_DIGIT_STROKE
 ) -> list[tuple[list[tuple[float, float]], float]]:
-    """Centre-line strokes for one digit in the artwork’s 16×27 glyph cell."""
+    """Centre-line strokes for one digit in the artwork’s 16×27 glyph cell.
+
+    Every digit spans the full 27 px outer height (like the printed “0”):
+    centre-lines run from ``stroke / 2`` to ``27 - stroke / 2``.  Shapes follow
+    the squarish rounded style of the card artwork: flat-top 2/3/5/7,
+    rounded-rectangle bowls for 6/8/9, slashed zero.
+    """
     half = stroke / 2
-    top = 3.0
-    bottom = 24.2
+    top = half
+    bottom = 27 - half
     if char == "0":
         ring = _rounded_rect_points(half, half, 16 - half, 27 - half, 6 - half)
         slash = [(5.0, 20.6), (11.0, 6.2)]
         return [(ring, stroke), (slash, stroke * 0.9)]
     if char == "1":
-        return [([(9.2, top), (9.2, bottom)], stroke), ([(4.4, 8.8), (9.2, top + 0.2)], stroke)]
+        return [
+            ([(9.2, top + 0.2), (9.2, bottom)], stroke),
+            ([(4.2, 8.4), (9.2, top + 0.6)], stroke),
+        ]
     if char == "2":
         return [
-            (_arc_points(8, 7.3, 4.75, 4.75, 180, 360), stroke),
-            ([(12.75, 7.3), (3.45, 23.6)], stroke),
-            ([(3.45, 23.6), (13.1, 23.6)], stroke),
+            (_arc_points(8, 6.5, 6.0, 4.5, 180, 360), stroke),
+            ([(14.0, 6.5), (2.0, bottom)], stroke),
+            ([(2.0, bottom), (14.0, bottom)], stroke),
         ]
     if char == "3":
         return [
-            ([(3.4, 3.5), (12.4, 3.5), (7.6, 11.6)], stroke),
-            (_arc_points(7.9, 17.4, 5.3, 5.9, -90, 140), stroke),
+            ([(2.8, top), (13.2, top), (7.9, 10.8)], stroke),
+            (_arc_points(7.9, 17.6, 6.1, 7.4, -90, 140), stroke),
         ]
     if char == "4":
         return [
-            ([(11.2, top), (11.2, bottom)], stroke),
-            ([(2.7, 17.0), (13.4, 17.0)], stroke),
-            ([(11.2, top + 0.2), (2.7, 17.0)], stroke),
+            ([(11.4, top), (11.4, bottom)], stroke),
+            ([(2.4, 16.6), (14.0, 16.6)], stroke),
+            ([(11.4, top + 0.2), (2.4, 16.6)], stroke),
         ]
     if char == "5":
         return [
-            ([(12.3, 3.5), (4.1, 3.5), (4.1, 11.3), (7.6, 11.3)], stroke),
-            (_arc_points(7.6, 17.3, 5.4, 6.0, -90, 140), stroke),
+            ([(13.2, top), (3.8, top), (3.8, 11.4), (7.9, 11.4)], stroke),
+            (_arc_points(7.9, 18.2, 6.1, 6.8, -90, 140), stroke),
         ]
     if char == "6":
-        lead = _bezier_points((11.9, 3.2), (7.6, 4.6), (3.7, 8.6), (3.3, 14.45))
-        return [(lead + _arc_points(8.0, 17.4, 5.4, 5.9, -150, 180), stroke)]
+        bowl = _rounded_rect_points(2.0, 12.4, 14.0, bottom, 4.2)
+        hook = _bezier_points((13.4, top + 0.5), (8.0, top - 0.5), (2.0, 3.0), (2.0, 9.6))
+        return [(hook + [(2.0, 16.0)], stroke), (bowl, stroke)]
     if char == "7":
-        return [([(3.2, 3.5), (13.0, 3.5), (5.6, 24.4)], stroke)]
+        return [([(2.6, top), (13.4, top), (6.4, bottom)], stroke)]
     if char == "8":
         return [
-            (_arc_points(8, 8.1, 4.55, 5.35, -90, 270), stroke),
-            (_arc_points(8, 18.7, 5.35, 5.85, -90, 270), stroke),
+            (_rounded_rect_points(2.6, top, 13.4, 12.8, 3.6), stroke),
+            (_rounded_rect_points(2.0, 13.4, 14.0, bottom, 4.0), stroke),
         ]
     if char == "9":
-        loop = _arc_points(8, 9.1, 5.3, 5.9, 150, 390)
-        tail = _bezier_points((12.6, 12.3), (12.5, 18.5), (10.0, 23.8), (4.0, 23.6))
-        return [(loop + tail, stroke)]
+        bowl = _rounded_rect_points(2.0, top, 14.0, 14.6, 4.2)
+        tail = _bezier_points((14.0, 10.0), (14.0, 21.2), (11.4, bottom), (4.4, bottom))
+        return [(bowl, stroke), (tail, stroke)]
     return []
 
 

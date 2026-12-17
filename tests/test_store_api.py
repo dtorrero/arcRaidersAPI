@@ -471,7 +471,11 @@ class TrialImageTests(unittest.TestCase):
             layer = trial_images.render_score_digits(char, 27, fill)
             self.assertEqual(layer.size, (16, 27), char)
             alpha = layer.getchannel("A")
-            self.assertIsNotNone(alpha.getbbox(), char)
+            bounds = alpha.getbbox()
+            self.assertIsNotNone(bounds, char)
+            # Every digit fills the full glyph height like the printed “0”.
+            self.assertEqual(bounds[1], 0, char)
+            self.assertEqual(bounds[3], 27, char)
             opaque = sum(alpha.histogram()[129:])
             self.assertGreater(opaque, 60, char)
         text = trial_images.render_score_digits("1750", 27, fill)
