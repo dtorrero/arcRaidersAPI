@@ -162,6 +162,128 @@ class NoteDialog(tk.Toplevel):
         self.destroy()
 
 
+class PointsDialog(tk.Toplevel):
+    """Modal editor for the current points of one weekly trial."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        heading: str,
+        subheading: str = "",
+        initial: int = 0,
+        on_save: Callable[[int], None],
+        on_clear: Callable[[], None],
+    ) -> None:
+        super().__init__(parent)
+        self._on_save = on_save
+        self._on_clear = on_clear
+        self._activate_job: str | None = None
+        self.title("Points")
+        self.configure(bg=COLORS["bg"])
+        self.transient(parent)
+        self.minsize(420, 210)
+        self.columnconfigure(0, weight=1)
+
+        top = ttk.Frame(self, padding=(14, 12, 14, 4))
+        top.grid(row=0, column=0, sticky="ew")
+        ttk.Label(
+            top, text=heading, style="Section.TLabel", wraplength=440, justify="left"
+        ).pack(anchor="w")
+        if subheading:
+            ttk.Label(
+                top, text=subheading, style="Muted.TLabel", wraplength=440, justify="left"
+            ).pack(anchor="w", pady=(2, 0))
+
+        entry_row = ttk.Frame(self, padding=(14, 8, 14, 2))
+        entry_row.grid(row=1, column=0, sticky="ew")
+        ttk.Label(entry_row, text="Current points", style="Muted.TLabel").pack(
+            side="left", padx=(0, 8)
+        )
+        self._entry_var = tk.StringVar(value=str(int(initial)) if initial else "0")
+        self._entry = ttk.Entry(entry_row, textvariable=self._entry_var, width=14)
+        self._entry.pack(side="left")
+        ttk.Label(entry_row, text="e.g. 1750", style="Muted.TLabel").pack(
+            side="left", padx=(8, 0)
+        )
+
+        self._error_var = tk.StringVar()
+        ttk.Label(
+            self,
+            textvariable=self._error_var,
+            style="Error.TLabel",
+            wraplength=440,
+            justify="left",
+        ).grid(row=2, column=0, sticky="w", padx=14, pady=(4, 0))
+
+        bottom = ttk.Frame(self, padding=(14, 10, 14, 12))
+        bottom.grid(row=3, column=0, sticky="ew")
+        ttk.Button(bottom, text="Save", style="Accent.TButton", command=self._save).pack(
+            side="right"
+        )
+        ttk.Button(bottom, text="Cancel", command=self._cancel).pack(
+            side="right", padx=(0, 6)
+        )
+        ttk.Button(bottom, text="Clear", command=self._clear).pack(side="left")
+
+        self.bind("<Return>", lambda _event: self._save())
+        self.bind("<KP_Enter>", lambda _event: self._save())
+        self.bind("<Escape>", lambda _event: self._cancel())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self._activate_job = self.after(10, self._activate)
+
+    @staticmethod
+    def parse_points(text: str) -> int | None:
+        """Parse a points entry (digits with optional commas/spaces); None if invalid."""
+        cleaned = "".join(
+            char for char in str(text) if char not in ", _"
+        )
+        if not cleaned or any(char not in "0123456789" for char in cleaned):
+            return None
+        return int(cleaned)
+
+    def _activate(self) -> None:
+        self._activate_job = None
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self._entry.focus_set()
+        self._entry.select_range(0, "end")
+
+    def _save(self) -> None:
+        value = self.parse_points(self._entry_var.get())
+        if value is None:
+            self._error_var.set(
+                "Enter a whole number of points, e.g. 1750 (commas are fine)."
+            )
+            return
+        callback = self._on_save
+        self._close()
+        callback(value)
+
+    def _clear(self) -> None:
+        callback = self._on_clear
+        self._close()
+        callback()
+
+    def _cancel(self) -> None:
+        self._close()
+
+    def _close(self) -> None:
+        if self._activate_job is not None:
+            try:
+                self.after_cancel(self._activate_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._activate_job = None
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
 class CheckPickerDialog(tk.Toplevel):
     """Modal checklist picker used for trial <-> event linking.
 
@@ -346,7 +468,12 @@ class CheckPickerDialog(tk.Toplevel):
         self._search_job = self.after(150, self._apply_search)
 
     def _apply_search(self) -> None:
-        self._search_job = None
+        if self._search_job is not None:
+            try:
+                self.after_cancel(self._search_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._search_job = None
         query = self._search_var.get().strip().casefold()
         if query == self._search_text:
             return
@@ -408,6 +535,7 @@ class App(tk.Tk):
         self._favorites: set[str] = set(self._state["favorites"])
         self._notes: dict[str, str] = dict(self._state["notes"])
         self._trial_links: dict[str, dict[str, Any]] = dict(self._state.get("trial_links") or {})
+        self._trial_points: dict[str, int] = dict(self._state.get("trial_points") or {})
         self._trials_feed: core.TrialFeed | None = None
         self._trials_error: str | None = None
         self._photo_cache = trial_images.PhotoCache()
@@ -1283,9 +1411,11 @@ class App(tk.Tk):
         self._notes = dict(imported["notes"])
         self._filters = core.Filters.from_dict(imported["filters"])
         self._trial_links = {key: dict(value) for key, value in imported["trial_links"].items()}
+        self._trial_points = dict(imported["trial_points"])
         self._state["favorites"] = list(imported["favorites"])
         self._state["notes"] = dict(imported["notes"])
         self._state["trial_links"] = self._trial_links
+        self._state["trial_points"] = self._trial_points
         self._state["filters"] = dict(imported["filters"])
         if imported["region"]:
             self._region = imported["region"]
@@ -1389,6 +1519,60 @@ class App(tk.Tk):
         if trial.map_names:
             parts.append("map: " + ", ".join(trial.map_names))
         return " · ".join(parts) if parts else "Weekly trial"
+
+    def _trial_progress_text(self, progress: core.TrialProgress) -> str:
+        points = f"{progress.points:,}"
+        if not progress.milestones:
+            return f"{points} pts"
+        if progress.complete:
+            goals = " / ".join(f"{value:,}" for value in progress.milestones)
+            return f"{points} pts · all goals reached ✓ ({goals})"
+        parts: list[str] = [f"{points} pts"]
+        for value in progress.milestones:
+            if value in progress.reached:
+                parts.append(f"{value:,} ✓")
+            elif value == progress.next_milestone:
+                parts.append(f"next goal {value:,} ({progress.remaining:,} to go)")
+            else:
+                parts.append(f"{value:,}")
+        return " · ".join(parts)
+
+    def open_points_dialog(self, trial: core.Trial) -> None:
+        details: list[str] = []
+        if trial.multiplier is not None:
+            details.append(f"×{trial.multiplier:g} multiplier")
+        if trial.milestones:
+            details.append(
+                "goals " + " / ".join(f"{value:,}" for value in trial.milestones)
+            )
+        subheading = (
+            " · ".join(details)
+            if details
+            else "No milestone goals listed for this trial"
+        )
+        current = int(self._trial_points.get(trial.id, 0))
+        PointsDialog(
+            self,
+            heading=f"Points — {trial.name}",
+            subheading=subheading,
+            initial=current,
+            on_save=lambda value: self.set_trial_points(trial.id, value),
+            on_clear=lambda: self.set_trial_points(trial.id, 0),
+        )
+
+    def set_trial_points(self, trial_id: str, points: int | None) -> None:
+        try:
+            value = max(0, int(points)) if points is not None else 0
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            self._trial_points[trial_id] = value
+        else:
+            self._trial_points.pop(trial_id, None)
+        self._state["trial_points"] = dict(self._trial_points)
+        self._save_state()
+        self._mark_dirty()
+        self._render_active()
 
     def _event_slot_text(
         self,
@@ -1719,6 +1903,27 @@ class App(tk.Tk):
             justify="left",
         ).grid(row=1, column=1, sticky="w", pady=(2, 0))
 
+        points = int(self._trial_points.get(trial.id, 0))
+        progress = core.trial_progress(points, trial.milestones)
+        events_row = 2
+        if progress.milestones or progress.points:
+            points_frame = ttk.Frame(card, style="Card.TFrame")
+            points_frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+            if progress.target is not None:
+                ttk.Progressbar(
+                    points_frame,
+                    style="Live.Horizontal.TProgressbar",
+                    maximum=progress.target,
+                    value=min(progress.points, progress.target),
+                    length=180,
+                ).pack(side="left", padx=(0, 10))
+            ttk.Label(
+                points_frame,
+                text=self._trial_progress_text(progress),
+                style="CardMuted.TLabel",
+            ).pack(side="left")
+            events_row = 3
+
         actions = ttk.Frame(card, style="Card.TFrame")
         actions.grid(row=0, column=2, rowspan=2, sticky="ne")
         ttk.Button(
@@ -1728,6 +1933,13 @@ class App(tk.Tk):
             command=lambda item=trial: self.open_trial_event_picker(item),
             takefocus=False,
         ).pack(side="left")
+        ttk.Button(
+            actions,
+            text=f"Points: {progress.points:,}" if progress.points else "Set points…",
+            style="Card.TButton",
+            command=lambda item=trial: self.open_points_dialog(item),
+            takefocus=False,
+        ).pack(side="left", padx=(6, 0))
         if trial.guide_link:
             ttk.Button(
                 actions,
@@ -1738,7 +1950,9 @@ class App(tk.Tk):
             ).pack(side="left", padx=(6, 0))
 
         events_frame = ttk.Frame(card, style="Card.TFrame")
-        events_frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        events_frame.grid(
+            row=events_row, column=0, columnspan=3, sticky="ew", pady=(8, 0)
+        )
         events = core.trial_events(self._trial_links, trial.id)
         if not events:
             ttk.Label(

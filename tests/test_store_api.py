@@ -39,6 +39,8 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(state["favorites"], [])
         self.assertEqual(state["notes"], {})
         self.assertEqual(state["trial_links"], {})
+        self.assertEqual(state["trial_points"], {})
+        self.assertEqual(store.STATE_VERSION, 3)
         self.assertEqual(state["filters"], core.Filters().to_dict())
 
         key_a = "Buried City::Bird City::2026-12-16T04:00:00Z"
@@ -89,6 +91,28 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(store.sanitize_state({})["trial_links"], {})
         self.assertEqual(store.sanitize_state({"trial_links": "junk"})["trial_links"], {})
 
+    def test_sanitize_trial_points(self):
+        cleaned = store.sanitize_state(
+            {
+                "trial_points": {
+                    "weekly-trial:a:1:2": 1500,
+                    "weekly-trial:b:1:2": 2000.0,
+                    "weekly-trial:c:1:2": 0,
+                    "weekly-trial:d:1:2": -10,
+                    "weekly-trial:e:1:2": "1500",
+                    "weekly-trial:f:1:2": True,
+                    "weekly-trial:g:1:2": 12.5,
+                    "": 5,
+                    7: 5,
+                }
+            }
+        )
+        self.assertEqual(
+            cleaned["trial_points"],
+            {"weekly-trial:a:1:2": 1500, "weekly-trial:b:1:2": 2000},
+        )
+        self.assertEqual(store.sanitize_state({"trial_points": "junk"})["trial_points"], {})
+
     def test_cache_dir_per_platform(self):
         self.assertEqual(
             store.cache_dir(env={"XDG_CACHE_HOME": "/tmp/cache"}, platform="linux", home="/home/u"),
@@ -129,6 +153,7 @@ class StoreTests(unittest.TestCase):
                 "events": [key],
             }
         }
+        state["trial_points"] = {"weekly-trial:hair:337:388774158": 1750}
         state["filters"] = core.Filters(kind="major", window="24h").to_dict()
         written = store.save_state(state, path)
         self.assertEqual(written, path)
@@ -144,6 +169,7 @@ class StoreTests(unittest.TestCase):
             "region": "brazil",
             "favorites": [key],
             "notes": {key: "n"},
+            "trial_points": {"weekly-trial:x:1:2": 1500},
             "filters": {"window": "live"},
         }
         store.export_state(state, path)
@@ -151,6 +177,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(loaded["region"], "brazil")
         self.assertEqual(loaded["favorites"], [key])
         self.assertEqual(loaded["notes"], {key: "n"})
+        self.assertEqual(loaded["trial_points"], {"weekly-trial:x:1:2": 1500})
         self.assertEqual(loaded["filters"]["window"], "live")
         with self.assertRaises(store.StateError):
             store.import_state(self.tmp / "missing.json")

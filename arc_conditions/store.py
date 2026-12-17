@@ -13,7 +13,7 @@ from .core import REGIONS, Filters, is_occurrence_key
 
 APP_DIR_NAME = "arcraiders-map-conditions"
 STATE_FILENAME = "state.json"
-STATE_VERSION = 2
+STATE_VERSION = 3
 
 
 class StateError(RuntimeError):
@@ -27,6 +27,7 @@ def default_state() -> dict[str, Any]:
         "favorites": [],
         "notes": {},
         "trial_links": {},
+        "trial_points": {},
         "filters": Filters().to_dict(),
     }
 
@@ -98,6 +99,24 @@ def _sanitize_trial_links(raw: Any) -> dict[str, dict[str, Any]]:
     return cleaned
 
 
+def _sanitize_trial_points(raw: Any) -> dict[str, int]:
+    cleaned: dict[str, int] = {}
+    if not isinstance(raw, Mapping):
+        return cleaned
+    for trial_id, value in raw.items():
+        if not isinstance(trial_id, str) or not trial_id or isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            points = value
+        elif isinstance(value, float) and value.is_integer():
+            points = int(value)
+        else:
+            continue
+        if points > 0:
+            cleaned[trial_id] = points
+    return cleaned
+
+
 def sanitize_state(raw: Any) -> dict[str, Any]:
     """Return a valid state dict, keeping whatever usable parts ``raw`` has."""
     state = default_state()
@@ -126,6 +145,7 @@ def sanitize_state(raw: Any) -> dict[str, Any]:
                 clean_notes[key] = text
         state["notes"] = clean_notes
     state["trial_links"] = _sanitize_trial_links(raw.get("trial_links"))
+    state["trial_points"] = _sanitize_trial_points(raw.get("trial_points"))
     state["filters"] = Filters.from_dict(raw.get("filters")).to_dict()
     return state
 

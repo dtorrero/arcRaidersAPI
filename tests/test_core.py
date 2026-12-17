@@ -930,6 +930,59 @@ class TrialLinkTests(unittest.TestCase):
         self.assertEqual(core.occurrence_trial_ids({}, self.early.key), [])
 
 
+class TrialProgressTests(unittest.TestCase):
+    def test_no_milestones(self):
+        progress = core.trial_progress(750, [])
+        self.assertEqual(progress.points, 750)
+        self.assertEqual(progress.milestones, ())
+        self.assertEqual(progress.reached, ())
+        self.assertIsNone(progress.next_milestone)
+        self.assertIsNone(progress.remaining)
+        self.assertIsNone(progress.target)
+        self.assertEqual(progress.fraction, 0.0)
+        self.assertFalse(progress.complete)
+
+    def test_progress_between_milestones(self):
+        progress = core.trial_progress(1500, [1000, 2000, 3000])
+        self.assertEqual(progress.points, 1500)
+        self.assertEqual(progress.milestones, (1000, 2000, 3000))
+        self.assertEqual(progress.reached, (1000,))
+        self.assertEqual(progress.next_milestone, 2000)
+        self.assertEqual(progress.remaining, 500)
+        self.assertEqual(progress.target, 3000)
+        self.assertAlmostEqual(progress.fraction, 0.5)
+        self.assertFalse(progress.complete)
+
+    def test_zero_and_exact_hits(self):
+        zero = core.trial_progress(0, [1000, 2000])
+        self.assertEqual(zero.next_milestone, 1000)
+        self.assertEqual(zero.remaining, 1000)
+        self.assertEqual(zero.reached, ())
+        exact = core.trial_progress(2000, [1000, 2000, 3000])
+        self.assertEqual(exact.reached, (1000, 2000))
+        self.assertEqual(exact.next_milestone, 3000)
+        self.assertEqual(exact.remaining, 1000)
+
+    def test_complete_and_overshoot(self):
+        done = core.trial_progress(3000, [1000, 2000, 3000])
+        self.assertTrue(done.complete)
+        self.assertIsNone(done.next_milestone)
+        self.assertIsNone(done.remaining)
+        self.assertEqual(done.fraction, 1.0)
+        over = core.trial_progress(4200, [1000, 2000, 3000])
+        self.assertTrue(over.complete)
+        self.assertEqual(over.points, 4200)
+        self.assertEqual(over.fraction, 1.0)
+
+    def test_messy_inputs(self):
+        progress = core.trial_progress(1200, [2000, 0, -5, 1000, 1000, "3000", True, None])
+        self.assertEqual(progress.milestones, (1000, 2000, 3000))
+        self.assertEqual(progress.next_milestone, 2000)
+        self.assertEqual(core.trial_progress(-50, [1000]).points, 0)
+        self.assertEqual(core.trial_progress(5, []).points, 5)
+        self.assertEqual(core.trial_progress("bad", [1000]).points, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 

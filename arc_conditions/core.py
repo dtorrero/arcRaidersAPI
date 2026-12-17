@@ -882,6 +882,61 @@ def normalize_trials(payload: Mapping[str, Any]) -> TrialFeed:
     )
 
 
+# ------------------------------------------------------ trial point progress
+
+
+@dataclass(frozen=True)
+class TrialProgress:
+    """Progress of a stored score against a trial's milestone goals."""
+
+    points: int
+    milestones: tuple[int, ...]
+    reached: tuple[int, ...]
+    next_milestone: int | None
+    remaining: int | None
+    target: int | None
+    fraction: float
+    complete: bool
+
+
+def trial_progress(points: int, milestones: Iterable[int]) -> TrialProgress:
+    """Compute milestone progress for ``points`` against ``milestones``."""
+    try:
+        clean_points = max(0, int(points))
+    except (TypeError, ValueError):
+        clean_points = 0
+    cleaned: set[int] = set()
+    for value in milestones:
+        if isinstance(value, bool):
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            cleaned.add(number)
+    clean_milestones = tuple(sorted(cleaned))
+    reached = tuple(value for value in clean_milestones if value <= clean_points)
+    next_milestone = next(
+        (value for value in clean_milestones if value > clean_points), None
+    )
+    remaining = next_milestone - clean_points if next_milestone is not None else None
+    target = clean_milestones[-1] if clean_milestones else None
+    fraction = (
+        min(1.0, clean_points / target) if target is not None and target > 0 else 0.0
+    )
+    return TrialProgress(
+        points=clean_points,
+        milestones=clean_milestones,
+        reached=reached,
+        next_milestone=next_milestone,
+        remaining=remaining,
+        target=target,
+        fraction=fraction,
+        complete=bool(clean_milestones) and next_milestone is None,
+    )
+
+
 # ----------------------------------------------- trial <-> event plan links
 
 

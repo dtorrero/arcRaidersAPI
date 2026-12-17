@@ -192,6 +192,15 @@ decode WebP by itself, so trial thumbnails use **Pillow** when it is installed
 `$XDG_CACHE_HOME/arcraiders-map-conditions/trial-images/`); without Pillow the
 tab works text-only with a ⚑ placeholder.
 
+**Points**: each trial card has a `Set points…` / `Points: 1,750` button that
+opens a small dialog to store your current score for that trial (commas and
+spaces are fine; `Clear` removes it). The card then shows a progress bar
+towards the highest milestone plus the milestone status — e.g.
+`1,500 pts · 1,000 ✓ · next goal 2,000 (500 to go) · 3,000`, or
+`3,400 pts · all goals reached ✓ (1,000 / 2,000 / 3,000)`. Scores belong to
+one trial id (i.e. one week) and are stored as `"trial_points": { "<trial
+id>": 1500 }` in `state.json` (included in Export/Import JSON).
+
 **Planning**: in the Trials tab click **Add event…** on a trial to tick any
 upcoming/live map · condition · day/time slot of the current schedule window;
 the picker has a search box and a **Select all shown (N)** checkbox that ticks
@@ -223,7 +232,8 @@ Favorites, notes, filters and the chosen region are stored as JSON:
 
 A corrupt or missing file falls back to defaults without crashing; writes are
 atomic (temp file + rename). *Export JSON…* / *Import JSON…* on the Saved tab
-back up or restore favorites, notes, trial links, filters and region.
+back up or restore favorites, notes, trial links, trial points, filters and
+region.
 
 Stars/notes are keyed per element by `"<Map>::<Condition>::<start UTC>"`
 (e.g. `Pendola Pass::Ceasefire::2026-12-16T13:00:00Z`), so each day/time slot
@@ -231,6 +241,10 @@ keeps its own star and note. Saved slots that have left the rolling API
 window stay in the file and are shown in the Saved tab as “no longer in the
 current API window” until you remove them. Older pair-level keys from the
 first version (`"<Map>::<Condition>"`) are dropped on load.
+
+Weekly-trial data lives in the same file: `"trial_links"` maps a trial id to
+its name/image snapshot and the planned occurrence keys, and `"trial_points"`
+maps a trial id to your current points (one entry per trial/week).
 
 ## Project layout
 

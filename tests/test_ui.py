@@ -621,6 +621,106 @@ class UiTests(unittest.TestCase):
             core.sort_occurrence_keys(all_keys),
         )
 
+    @staticmethod
+    def _descendants(widget: tk.Misc) -> list[tk.Misc]:
+        found: list[tk.Misc] = []
+        for child in widget.winfo_children():
+            found.append(child)
+            found.extend(UiTests._descendants(child))
+        return found
+
+    def test_trial_points_set_display_dialog_and_clear(self):
+        trial = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
+        self.app._notebook.select(3)
+        self.app.update()
+        self.assertEqual(self.app._current_tab, "trials")
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Set points…", joined)
+        self.assertNotIn("1,500 pts", joined)
+
+        self.app.set_trial_points(trial.id, 1500)
+        self.app.update()
+        texts = self._texts(self.app._trials_body)
+        joined = " ".join(texts)
+        self.assertIn("1,500 pts", joined)
+        self.assertIn("1,000 ✓", joined)
+        self.assertIn("next goal 2,000 (500 to go)", joined)
+        self.assertIn("Points: 1,500", joined)
+        bars = [w for w in self._descendants(self.app._trials_body) if isinstance(w, ttk.Progressbar)]
+        self.assertGreaterEqual(len(bars), 1)
+        self.assertEqual(store.load_state()["trial_points"], {trial.id: 1500})
+
+        self.app.set_trial_points(trial.id, 3400)
+        self.app.update()
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("3,400 pts", joined)
+        self.assertIn("all goals reached ✓ (1,000 / 2,000 / 3,000)", joined)
+
+        # dialog: prefilled, rejects bad input, saves a valid value
+        self.app.open_points_dialog(trial)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        self.assertEqual(dialog._entry_var.get(), "3400")
+        dialog._entry_var.set("abc")
+        dialog._save()
+        self.app.update()
+        self.assertEqual(self._dialogs(), [dialog])
+        self.assertIn("whole number", dialog._error_var.get())
+        self.assertEqual(self.app._trial_points[trial.id], 3400)
+        dialog._entry_var.set("1,750")
+        dialog._save()
+        self.app.update()
+        self.assertEqual(self._dialogs(), [])
+        self.assertEqual(self.app._trial_points[trial.id], 1750)
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("1,750 pts", joined)
+        self.assertIn("Points: 1,750", joined)
+
+        # Clear removes the stored score and the progress row
+        self.app.open_points_dialog(trial)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        dialog._clear()
+        self.app.update()
+        self.assertNotIn(trial.id, self.app._trial_points)
+        self.assertNotIn(trial.id, store.load_state()["trial_points"])
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Set points…", joined)
+        self.assertNotIn("1,750 pts", joined)
+
+    def test_trial_points_dialog_cancel_keeps_value(self):
+        trial = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
+        self.app.set_trial_points(trial.id, 500)
+        self.app.open_points_dialog(trial)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        dialog._entry_var.set("9999")
+        dialog._cancel()
+        self.app.update()
+        self.assertEqual(self._dialogs(), [])
+        self.assertEqual(self.app._trial_points[trial.id], 500)
+
+    def test_trial_points_shown_on_archived_trial_cards(self):
+        occurrence = self._live_occurrence()
+        archived_id = "weekly-trial:old:1:111"
+        self.app._save_trial_links(
+            {
+                archived_id: {
+                    "name": "Old Week Trial",
+                    "image_url": "",
+                    "events": [occurrence.key],
+                }
+            }
+        )
+        self.app.set_trial_points(archived_id, 1200)
+        self.app.update()
+        self.app._notebook.select(3)
+        self.app.update()
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Old Week Trial", joined)
+        self.assertIn("1,200 pts", joined)
+        self.assertIn("Points: 1,200", joined)
+
     def test_trials_tab_error_state_when_feed_missing(self):
         def failing(**kwargs):
             raise RuntimeError("trials down")
