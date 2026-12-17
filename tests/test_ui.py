@@ -8,12 +8,13 @@ import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest import mock
 
 import tkinter as tk
 from tkinter import ttk
 
-from arc_conditions import core, store, ui
+from arc_conditions import core, store, trial_images, ui
 
 UTC = timezone.utc
 
@@ -720,6 +721,34 @@ class UiTests(unittest.TestCase):
         self.assertIn("Old Week Trial", joined)
         self.assertIn("1,200 pts", joined)
         self.assertIn("Points: 1,200", joined)
+
+    @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
+    def test_photo_cache_get_scored_renders_and_caches(self):
+        from PIL import Image, ImageDraw
+
+        directory = Path(self._config.name)
+        url = "https://static.example/scored.webp"
+        target = trial_images.cache_file(url, directory)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        image = Image.new("RGB", (439, 670), (40, 42, 48))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle(
+            (212, 518, 227, 544), radius=7, outline=(250, 242, 228), width=3
+        )
+        image.save(target, format="PNG")
+        cache = trial_images.PhotoCache(directory)
+        photo = cache.get_scored(url, (190, 290), 1750)
+        self.assertIsNotNone(photo)
+        self.assertLessEqual(photo.width(), 190)
+        self.assertLessEqual(photo.height(), 290)
+        self.assertIs(cache.get_scored(url, (190, 290), 1750), photo)
+        other = cache.get_scored(url, (190, 290), 2000)
+        self.assertIsNotNone(other)
+        self.assertIsNot(other, photo)
+        missing = cache.get_scored(
+            "https://static.example/missing.webp", (190, 290), 1750
+        )
+        self.assertIsNone(missing)
 
     def test_trials_tab_error_state_when_feed_missing(self):
         def failing(**kwargs):

@@ -371,6 +371,64 @@ class TrialImageTests(unittest.TestCase):
         self.assertEqual(downloaded, [])
         self.assertEqual(calls, [])
 
+    @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
+    def test_find_score_box_detects_glyph_and_ignores_noise(self):
+        from PIL import Image, ImageDraw
+
+        image = Image.new("RGB", (439, 670), (40, 42, 48))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((0, 0, 438, 200), fill=(246, 239, 228))
+        draw.rounded_rectangle(
+            (212, 518, 227, 544), radius=7, outline=(250, 242, 228), width=3
+        )
+        for star_x in (150, 200, 250):
+            draw.rectangle((star_x, 575, star_x + 34, 605), fill=(147, 140, 131))
+        box = trial_images.find_score_box(image)
+        self.assertIsNotNone(box)
+        x0, y0, x1, y1 = box
+        self.assertLessEqual(abs(x0 - 212), 2)
+        self.assertLessEqual(abs(y0 - 518), 2)
+        self.assertLessEqual(abs(x1 - 227), 2)
+        self.assertLessEqual(abs(y1 - 544), 2)
+        plain = Image.new("RGB", (439, 670), (40, 42, 48))
+        self.assertIsNone(trial_images.find_score_box(plain))
+
+    @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
+    def test_compose_score_draws_capsule_and_respects_zero(self):
+        from PIL import Image, ImageDraw
+
+        image = Image.new("RGBA", (439, 670), (40, 42, 48, 255))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle(
+            (212, 518, 227, 544), radius=7, outline=(250, 242, 228), width=3
+        )
+        original = image.tobytes()
+        self.assertEqual(trial_images.compose_score(image, 0).tobytes(), original)
+        scored = trial_images.compose_score(image, 1750)
+        self.assertNotEqual(scored.tobytes(), original)
+        pixels = scored.convert("RGB").load()
+        cream = [
+            (x, y)
+            for x in range(150, 300)
+            for y in range(495, 570)
+            if pixels[x, y][0] > 235 and pixels[x, y][1] > 225 and pixels[x, y][2] > 205
+        ]
+        self.assertGreater(len(cream), 400)
+        xs = [point[0] for point in cream]
+        ys = [point[1] for point in cream]
+        mid_x = (min(xs) + max(xs)) // 2
+        mid_y = (min(ys) + max(ys)) // 2
+        dark_inside = sum(
+            1
+            for x in range(mid_x - 28, mid_x + 28)
+            for y in range(mid_y - 12, mid_y + 12)
+            if max(pixels[x, y]) < 90
+        )
+        self.assertGreater(dark_inside, 20)
+        plain = Image.new("RGBA", (200, 300), (40, 42, 48, 255))
+        before = plain.tobytes()
+        self.assertEqual(trial_images.compose_score(plain, 1750).tobytes(), before)
+
     def test_photo_cache_returns_none_for_missing_files(self):
         cache = trial_images.PhotoCache(self.directory)
         self.assertIsNone(cache.get("", (20, 20)))
