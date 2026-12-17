@@ -196,7 +196,9 @@ tab works text-only with a ⚑ placeholder.
 upcoming/live map · condition · day/time slot of the current schedule window;
 on any Schedule/Live card click **⚑ Trial…** to tick which trials that slot is
 for. Chips on the cards and the event rows on the trials show the links both
-ways. Links are stored in `state.json` as
+ways. When attached events have ended (or left the API window) the Trials tab
+offers a **Clear ended events (N)** button that removes those stale links from
+all trials after a confirmation. Links are stored in `state.json` as
 `"trial_links": { "<trial id>": { "name": …, "image_url": …, "events": [ "<Map>::<Condition>::<start UTC>", … ] } }`
 (the name/image snapshot keeps older-week plans readable after the trial leaves
 the feed; those appear under “PLANNED FROM EARLIER WEEKS”).

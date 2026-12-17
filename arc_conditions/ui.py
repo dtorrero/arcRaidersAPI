@@ -1423,6 +1423,25 @@ class App(tk.Tk):
             core.unlink_trial_event(self._trial_links, trial_id, occurrence_key)
         )
 
+    def clear_ended_trial_events(self, *, confirm: bool = True) -> int:
+        """Remove events that have ended (or left the feed) from all trials."""
+        pruned, removed = core.prune_ended_trial_events(
+            self._trial_links, self._occurrences, self._now()
+        )
+        if removed == 0:
+            return 0
+        if confirm:
+            plural = "" if removed == 1 else "s"
+            confirmed = messagebox.askyesno(
+                "Clear ended events",
+                f"Remove {removed} ended event{plural} from your trial plan?",
+                parent=self,
+            )
+            if not confirmed:
+                return 0
+        self._save_trial_links(pruned)
+        return removed
+
     def _apply_occurrence_trials(
         self, occurrence_key: str, selected: dict[str, tuple[str, str]]
     ) -> None:
@@ -1590,6 +1609,15 @@ class App(tk.Tk):
         ttk.Label(
             selector_row, text=f"{len(week.trials)} trials", style="Muted.TLabel"
         ).pack(side="left", padx=(10, 0))
+        _, ended_count = core.prune_ended_trial_events(
+            self._trial_links, self._occurrences, now
+        )
+        if ended_count:
+            ttk.Button(
+                selector_row,
+                text=f"Clear ended events ({ended_count})",
+                command=self.clear_ended_trial_events,
+            ).pack(side="right")
         for trial in week.trials:
             self._build_trial_card(body, trial, now)
         archived = [trial_id for trial_id in self._trial_links if trial_id not in feed.by_id]

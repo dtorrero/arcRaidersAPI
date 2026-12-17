@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 import tkinter as tk
 from tkinter import ttk
@@ -520,6 +521,37 @@ class UiTests(unittest.TestCase):
         schedule_texts = " ".join(self._texts(self.app._schedule_body))
         self.assertIn("⚑ Old Week Trial", schedule_texts)
         self.assertIn("⚑ Vanished Trial", schedule_texts)
+
+    def test_clear_ended_trial_events_button(self):
+        hairpin = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
+        now = self.app._now()
+        upcoming = core.apply_filters(self.app._occurrences, core.Filters(), now)
+        ended = [occ for occ in self.app._occurrences if occ.end <= now]
+        self.assertTrue(ended, "fixture should include an ended occurrence")
+        keep_key = upcoming[0].key
+        missing_key = "Spaceport::Ceasefire::2026-12-16T01:00:00Z"
+        links = core.link_trial_event({}, hairpin, keep_key)
+        links = core.link_trial_event(links, hairpin, ended[0].key)
+        links = core.link_trial_event(links, hairpin, missing_key)
+        self.app._save_trial_links(links)
+        self.app._notebook.select(3)
+        self.app.update()
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("Clear ended events (2)", joined)
+
+        with mock.patch.object(ui.messagebox, "askyesno", return_value=False) as ask:
+            self.assertEqual(self.app.clear_ended_trial_events(), 0)
+            ask.assert_called_once()
+        self.assertEqual(len(core.trial_events(self.app._trial_links, hairpin.id)), 3)
+
+        removed = self.app.clear_ended_trial_events(confirm=False)
+        self.assertEqual(removed, 2)
+        self.assertEqual(core.trial_events(self.app._trial_links, hairpin.id), [keep_key])
+        self.app.update()
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertNotIn("Clear ended events", joined)
+        state = store.load_state()
+        self.assertEqual(state["trial_links"][hairpin.id]["events"], [keep_key])
 
     def test_trials_tab_error_state_when_feed_missing(self):
         def failing(**kwargs):

@@ -961,6 +961,36 @@ def set_occurrence_trials(
     return updated
 
 
+def prune_ended_trial_events(
+    links: Mapping[str, Any],
+    occurrences: Iterable[Occurrence],
+    now: datetime,
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """Return a copy of ``links`` without events that have ended or left the feed.
+
+    An attached occurrence counts as ended when it is no longer in ``occurrences``
+    (left the rolling API window) or its ``end`` is not after ``now``. Trials left
+    without any event are dropped from the links. Returns the new links and the
+    number of removed events.
+    """
+    by_key = {occurrence.key: occurrence for occurrence in occurrences}
+    updated = _clone_trial_links(links)
+    removed = 0
+    for trial_id in list(updated):
+        kept: list[str] = []
+        for key in updated[trial_id]["events"]:
+            occurrence = by_key.get(key)
+            if occurrence is None or occurrence.end <= now:
+                removed += 1
+            else:
+                kept.append(key)
+        if kept:
+            updated[trial_id]["events"] = kept
+        else:
+            updated.pop(trial_id)
+    return updated, removed
+
+
 def trial_events(links: Mapping[str, Any], trial_id: str) -> list[str]:
     """Occurrence keys planned for ``trial_id``, sorted chronologically."""
     entry = (links or {}).get(trial_id)

@@ -887,6 +887,39 @@ class TrialLinkTests(unittest.TestCase):
         links = core.set_occurrence_trials(links, self.early.key, {})
         self.assertEqual(links, {})
 
+    def test_prune_ended_trial_events(self):
+        feed = core.normalize_trials(make_trials_payload())
+        hairpin = next(trial for trial in feed.active if trial.trial_id == "hair")
+        bastion = next(trial for trial in feed.active if trial.trial_id == "bastion")
+        live = occ("Pendola Pass", "Snowblind", "major", NOW)
+        upcoming = occ("Buried City", "Bird City", "minor", NOW + timedelta(hours=2))
+        ended = occ("Riven Tides", "Night Raid", "major", NOW - timedelta(hours=2))
+        missing_key = "Spaceport::Ceasefire::2026-12-16T01:00:00Z"
+
+        links: dict = {}
+        links = core.link_trial_event(links, hairpin, live.key)
+        links = core.link_trial_event(links, hairpin, upcoming.key)
+        links = core.link_trial_event(links, hairpin, ended.key)
+        links = core.link_trial_event(links, hairpin, missing_key)
+        links = core.link_trial_event(links, bastion, ended.key)
+        original = {key: list(value["events"]) for key, value in links.items()}
+
+        pruned, removed = core.prune_ended_trial_events(
+            links, [live, upcoming, ended], NOW
+        )
+        self.assertEqual(removed, 3)
+        self.assertEqual(core.trial_events(pruned, hairpin.id), [live.key, upcoming.key])
+        self.assertNotIn(bastion.id, pruned)
+        self.assertEqual(
+            {key: list(value["events"]) for key, value in links.items()}, original
+        )
+        self.assertEqual(core.prune_ended_trial_events({}, [], NOW), ({}, 0))
+        everything_ended, removed_all = core.prune_ended_trial_events(
+            links, [live, upcoming, ended], NOW + timedelta(days=3)
+        )
+        self.assertEqual(removed_all, 5)
+        self.assertEqual(everything_ended, {})
+
     def test_sort_occurrence_keys_and_edge_cases(self):
         keys = [self.later.key, "garbage", self.early.key]
         self.assertEqual(
