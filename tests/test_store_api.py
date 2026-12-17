@@ -465,6 +465,65 @@ class TrialImageTests(unittest.TestCase):
         self.assertGreater(len(cream), 300)
 
     @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
+    def test_compose_score_fills_earned_stars_yellow(self):
+        from PIL import Image, ImageDraw
+
+        def card() -> Image.Image:
+            image = Image.new("RGBA", (439, 670), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(image)
+            draw.rectangle((20, 42, 419, 627), fill=(40, 42, 48, 255))
+            draw.rounded_rectangle(
+                (212, 518, 227, 544), radius=7, outline=(250, 242, 228, 255), width=3
+            )
+            return image
+
+        def gold_stars(image: Image.Image) -> list[bool]:
+            pixels = image.convert("RGB").load()
+            hits: list[bool] = []
+            for cx, cy, radius in trial_images.star_geometry((20, 42, 420, 628)):
+                found = False
+                for x in range(int(cx - radius), int(cx + radius) + 1):
+                    for y in range(int(cy - radius), int(cy + radius) + 1):
+                        red, green, blue = pixels[x, y]
+                        if red > 200 and 120 < green < 200 and blue < 110:
+                            found = True
+                            break
+                    if found:
+                        break
+                hits.append(found)
+            return hits
+
+        geometry = trial_images.star_geometry((20, 42, 420, 628))
+        self.assertEqual(len(geometry), 3)
+        self.assertTrue(geometry[0][0] < geometry[1][0] < geometry[2][0])
+        base = card()
+        composed = trial_images.compose_score(base, 1500, stars=0)
+        self.assertEqual(gold_stars(composed), [False, False, False])
+        self.assertEqual(
+            gold_stars(trial_images.compose_score(base, 1500, stars=1)),
+            [True, False, False],
+        )
+        self.assertEqual(
+            gold_stars(trial_images.compose_score(base, 1500, stars=2)),
+            [True, True, False],
+        )
+        self.assertEqual(
+            gold_stars(trial_images.compose_score(base, 1500, stars=3)),
+            [True, True, True],
+        )
+        self.assertEqual(
+            gold_stars(trial_images.compose_score(base, 1500, stars=9)),
+            [True, True, True],
+        )
+        self.assertEqual(
+            gold_stars(trial_images.compose_score(base, 0, stars=1)),
+            [True, False, False],
+        )
+        self.assertEqual(
+            trial_images.compose_score(base, 0, stars=0).tobytes(), base.tobytes()
+        )
+
+    @unittest.skipUnless(trial_images.pillow_available(), "Pillow not installed")
     def test_fit_artwork_rgba_trims_margins_and_normalises_templates(self):
         from PIL import Image
 

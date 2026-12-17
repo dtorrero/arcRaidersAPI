@@ -2202,11 +2202,12 @@ class App(tk.Tk):
         grid = ttk.Frame(body, style="Bg.TFrame")
         grid.pack(fill="x", padx=2, pady=(6, 8))
         self._summary_grid = grid
+        grid.rowconfigure(0, weight=1)
         for column in range(len(trials)):
             grid.columnconfigure(column, weight=1, uniform="summary")
         for index, trial in enumerate(trials):
             self._build_summary_card(grid, trial, now, image_size).grid(
-                row=0, column=index, sticky="n", padx=6, pady=6
+                row=0, column=index, sticky="ns", padx=6, pady=6
             )
 
     @staticmethod
@@ -2226,9 +2227,21 @@ class App(tk.Tk):
         points = int(self._trial_points.get(trial.id, 0))
         progress = core.trial_progress(points, trial.milestones)
         image_width, image_height = image_size
+        # Pack the button first with side="bottom" so it sits on the same
+        # bottom line in every card when the row stretches them to one height.
+        ttk.Button(
+            card,
+            text=f"Points: {progress.points:,}" if progress.points else "Set points…",
+            style="Card.TButton",
+            command=lambda item=trial: self.open_points_dialog(item),
+            takefocus=False,
+        ).pack(side="bottom", anchor="w", pady=(8, 0))
 
         photo = self._photo_cache.get_scored(
-            trial.image_url, (image_width, image_height), points
+            trial.image_url,
+            (image_width, image_height),
+            points,
+            len(progress.reached),
         )
         if photo is not None:
             image_label = ttk.Label(
@@ -2288,13 +2301,6 @@ class App(tk.Tk):
         ttk.Label(card, text=events_text, style="CardMuted.TLabel").pack(
             anchor="w", pady=(4, 0)
         )
-        ttk.Button(
-            card,
-            text=f"Points: {progress.points:,}" if progress.points else "Set points…",
-            style="Card.TButton",
-            command=lambda item=trial: self.open_points_dialog(item),
-            takefocus=False,
-        ).pack(anchor="w", pady=(8, 0))
         return card
 
     # -------------------------------------------------------------- renderers

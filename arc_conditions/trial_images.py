@@ -450,24 +450,130 @@ def _inpaint_masked(rgb: Any, mask: Any) -> None:
     rgb.paste(soft, (0, 0), mask)
 
 
-def compose_score(image: Any, points: int) -> Any:
+STAR_FILL = (246, 176, 59)
+STAR_COUNT = 3
+# The printed stars sit at fixed spots relative to the visible card artwork
+# (measured on MetaForge’s 400 px-wide template): centres at these x offsets
+# from the card’s left edge, 51.5 px above its bottom edge, outer radius 18.6.
+STAR_X_OFFSETS = (159.5, 199.5, 239.5)
+STAR_BASELINE_OFFSET = 51.5
+STAR_RADIUS = 18.6
+STAR_REFERENCE_WIDTH = 400.0
+
+
+def star_geometry(
+    content_box: tuple[int, int, int, int],
+) -> list[tuple[float, float, float]]:
+    """Centres and outer radii of the three printed stars on a trial card.
+
+    ``content_box`` is the card’s visible (alpha) bounding box; the printed
+    stars scale and move with the template, so their positions are derived
+    from it rather than hard-coded per template.
+    """
+    x0, _y0, x1, y1 = content_box
+    scale = (x1 - x0) / STAR_REFERENCE_WIDTH
+    centre_y = y1 - STAR_BASELINE_OFFSET * scale
+    radius = STAR_RADIUS * scale
+    return [(x0 + offset * scale, centre_y, radius) for offset in STAR_X_OFFSETS]
+
+
+def _star_polygon(
+    cx: float,
+    cy: float,
+    outer: float,
+    inner_ratio: float = 0.48,
+    round_ratio: float = 0.18,
+    points: int = 5,
+    steps: int = 6,
+) -> list[tuple[float, float]]:
+    """Rounded 5-point star outline matching the printed star silhouette."""
+    vertices: list[tuple[float, float]] = []
+    for index in range(points * 2):
+        angle = -math.pi / 2 + index * math.pi / points
+        radius = outer if index % 2 == 0 else outer * inner_ratio
+        vertices.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
+
+    def towards(
+        origin: tuple[float, float], target: tuple[float, float], distance: float
+    ) -> tuple[float, float]:
+        dx = target[0] - origin[0]
+        dy = target[1] - origin[1]
+        length = math.hypot(dx, dy) or 1.0
+        return (origin[0] + dx / length * distance, origin[1] + dy / length * distance)
+
+    outline: list[tuple[float, float]] = []
+    count = len(vertices)
+    cut = outer * round_ratio
+    for index in range(count):
+        previous = vertices[index - 1]
+        current = vertices[index]
+        following = vertices[(index + 1) % count]
+        entry = towards(current, previous, cut)
+        exit_point = towards(current, following, cut)
+        for step in range(steps + 1):
+            ratio = step / steps
+            outline.append(
+                (
+                    (1 - ratio) ** 2 * entry[0]
+                    + 2 * (1 - ratio) * ratio * current[0]
+                    + ratio ** 2 * exit_point[0],
+                    (1 - ratio) ** 2 * entry[1]
+                    + 2 * (1 - ratio) * ratio * current[1]
+                    + ratio ** 2 * exit_point[1],
+                )
+            )
+    return outline
+
+
+def _fill_stars(
+    rgb: Any, content_box: tuple[int, int, int, int], count: int
+) -> None:
+    """Paint ``count`` printed stars yellow, left to right, on ``rgb``."""
+    from PIL import Image, ImageDraw
+
+    stars = star_geometry(content_box)[: max(0, min(STAR_COUNT, int(count)))]
+    if not stars:
+        return
+    supersample = 4
+    layer = Image.new(
+        "RGBA",
+        (rgb.width * supersample, rgb.height * supersample),
+        (0, 0, 0, 0),
+    )
+    draw = ImageDraw.Draw(layer)
+    for cx, cy, radius in stars:
+        draw.polygon(
+            _star_polygon(cx * supersample, cy * supersample, radius * supersample),
+            fill=STAR_FILL + (255,),
+        )
+    layer = layer.resize(rgb.size, Image.LANCZOS)
+    rgb.paste(layer, (0, 0), layer)
+
+
+def compose_score(image: Any, points: int, stars: int = 0) -> Any:
     """Return ``image`` with ``points`` drawn where the artwork prints “0”.
 
     The printed cream “0” is detected per image, erased by inpainting the
     photo around it, and ``points`` is drawn in its place as cream monoline
     stroke digits matching the glyph’s slashed style — directly on the photo,
-    no capsule or font file.  The artwork’s transparency is preserved: the
-    MetaForge cards are RGBA with transparent cut-outs (and arbitrary RGB
-    hidden under fully transparent pixels, which is blanked before detection
-    and restored as transparency on the result).  ``points <= 0`` (or an
-    artwork without a detectable score glyph) returns the image unchanged —
-    the art already shows “0”.
+    no capsule or font file.  ``stars`` (0–3, one per reached trial goal) also
+    paints that many of the artwork’s three printed stars yellow, left to
+    right.  The artwork’s transparency is preserved: the MetaForge cards are
+    RGBA with transparent cut-outs (and arbitrary RGB hidden under fully
+    transparent pixels, which is blanked before detection and restored as
+    transparency on the result).  ``points <= 0`` together with ``stars <= 0``
+    (or an artwork without a detectable score glyph) returns the image
+    unchanged — the art already shows “0”.
     """
     try:
         value = int(points)
     except (TypeError, ValueError):
         value = 0
-    if value <= 0:
+    try:
+        star_count = max(0, min(STAR_COUNT, int(stars)))
+    except (TypeError, ValueError):
+        star_count = 0
+    if value <= 0 and star_count <= 0:
         return image
     try:
         from PIL import Image  # noqa: F401
@@ -475,39 +581,47 @@ def compose_score(image: Any, points: int) -> Any:
         return image
     rgba = image if image.mode == "RGBA" else image.convert("RGBA")
     alpha = rgba.getchannel("A")
+    content_box = alpha.getbbox()
     working = rgba.convert("RGB")
     # Blank the junk RGB hidden under transparent pixels so glyph detection
     # and the photo repair never see it.
     working.paste((0, 0, 0), mask=alpha.point(lambda value: 255 if value < 8 else 0))
-    box = find_score_box(working)
-    if box is None:
+    drawn = False
+    if value > 0:
+        box = find_score_box(working)
+        if box is not None:
+            x0, y0, x1, y1 = box
+            mask = _score_glyph_mask(working, box)
+            if mask.getbbox() is not None:
+                pixels = working.load()
+                glyph_pixels = [
+                    pixels[x, y]
+                    for y in range(y0, y1 + 1)
+                    for x in range(x0, x1 + 1)
+                    if pixels[x, y][0] > 205 and pixels[x, y][2] > 170
+                ]
+                if glyph_pixels:
+                    fill = tuple(
+                        sum(colour[index] for colour in glyph_pixels)
+                        // len(glyph_pixels)
+                        for index in range(3)
+                    )
+                else:
+                    fill = SCORE_FILL_FALLBACK
+                _inpaint_masked(working, mask)
+                glyph_height = y1 - y0 + 1
+                digits = render_score_digits(str(value), glyph_height, fill)
+                centre_x = (x0 + x1 + 1) / 2
+                centre_y = (y0 + y1 + 1) / 2
+                left = int(round(centre_x - digits.width / 2))
+                top = int(round(centre_y - digits.height / 2))
+                working.paste(digits, (left, top), digits)
+                drawn = True
+    if star_count > 0 and content_box is not None:
+        _fill_stars(working, content_box, star_count)
+        drawn = True
+    if not drawn:
         return image
-    x0, y0, x1, y1 = box
-    mask = _score_glyph_mask(working, box)
-    if mask.getbbox() is None:
-        return image
-    pixels = working.load()
-    glyph_pixels = [
-        pixels[x, y]
-        for y in range(y0, y1 + 1)
-        for x in range(x0, x1 + 1)
-        if pixels[x, y][0] > 205 and pixels[x, y][2] > 170
-    ]
-    if glyph_pixels:
-        fill = tuple(
-            sum(colour[index] for colour in glyph_pixels) // len(glyph_pixels)
-            for index in range(3)
-        )
-    else:
-        fill = SCORE_FILL_FALLBACK
-    _inpaint_masked(working, mask)
-    glyph_height = y1 - y0 + 1
-    digits = render_score_digits(str(value), glyph_height, fill)
-    centre_x = (x0 + x1 + 1) / 2
-    centre_y = (y0 + y1 + 1) / 2
-    left = int(round(centre_x - digits.width / 2))
-    top = int(round(centre_y - digits.height / 2))
-    working.paste(digits, (left, top), digits)
     if image.mode == "RGBA":
         working.putalpha(alpha)
         return working
@@ -584,11 +698,20 @@ class PhotoCache:
         self._refs[key] = photo
         return photo
 
-    def get_scored(self, url: str, size: tuple[int, int], points: int) -> Any:
-        """PhotoImage of ``url`` at most ``size`` with ``points`` drawn over the “0”."""
+    def get_scored(
+        self, url: str, size: tuple[int, int], points: int, stars: int = 0
+    ) -> Any:
+        """PhotoImage of ``url`` at most ``size`` with ``points`` over the “0”.
+
+        ``stars`` (0–3) paints that many printed stars yellow.
+        """
         if not url:
             return None
-        key = ("scored", url, int(size[0]), int(size[1]), int(points))
+        try:
+            star_count = max(0, min(STAR_COUNT, int(stars)))
+        except (TypeError, ValueError):
+            star_count = 0
+        key = ("scored", url, int(size[0]), int(size[1]), int(points), star_count)
         cached = self._refs.get(key)
         if cached is not None:
             return cached
@@ -604,7 +727,7 @@ class PhotoCache:
             return None
         try:
             with Image.open(path) as source:
-                image = compose_score(source.convert("RGBA"), points)
+                image = compose_score(source.convert("RGBA"), points, stars=star_count)
                 image = fit_artwork_rgba(image, (key[2], key[3]))
                 photo = ImageTk.PhotoImage(image)
         except Exception:  # noqa: BLE001

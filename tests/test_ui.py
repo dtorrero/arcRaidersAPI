@@ -850,6 +850,25 @@ class UiTests(unittest.TestCase):
         self.app.update()
         self.assertEqual(self._dialogs(), [])
 
+    def test_summary_passes_earned_stars_to_scored_artwork(self):
+        hairpin = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
+        bastion = next(t for t in self.app._trials_feed.active if t.trial_id == "bastion")
+        self.app.set_trial_points(hairpin.id, 1500)
+        self.app.set_trial_points(bastion.id, 3200)
+        calls: dict[str, tuple[int, int]] = {}
+
+        def fake_get_scored(url, size, points, stars=0):
+            calls[url] = (points, stars)
+            return None
+
+        cache = mock.Mock()
+        cache.get_scored.side_effect = fake_get_scored
+        self.app._photo_cache = cache
+        self.app._notebook.select(4)
+        self.app.update()
+        self.assertEqual(calls[hairpin.image_url], (1500, 1))
+        self.assertEqual(calls[bastion.image_url], (3200, 3))
+
     def test_summary_image_size_clamps_to_row_width(self):
         size = ui.App._summary_image_size
         self.assertEqual(size(910, 5), (150, 220))
@@ -888,6 +907,16 @@ class UiTests(unittest.TestCase):
             infos = [card.grid_info() for card in cards]
             self.assertEqual({int(info["row"]) for info in infos}, {0})
             self.assertEqual([int(info["column"]) for info in infos], [0, 1, 2, 3, 4])
+            # All card rectangles share one height and their buttons line up.
+            heights = {card.winfo_height() for card in cards}
+            self.assertEqual(len(heights), 1)
+            self.assertGreater(heights.pop(), 0)
+            button_rows = set()
+            for card in cards:
+                buttons = self._buttons(card)
+                self.assertEqual(len(buttons), 1)
+                button_rows.add((buttons[0].winfo_rooty(), buttons[0].winfo_height()))
+            self.assertEqual(len(button_rows), 1)
             labels = [self.app._summary_image_labels[t.id] for t in trials]
             self.assertTrue(all(label is not None for label in labels))
             self.assertEqual(len({label.winfo_rooty() for label in labels}), 1)
