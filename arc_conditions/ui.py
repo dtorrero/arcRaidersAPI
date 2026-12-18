@@ -1951,6 +1951,28 @@ class App(tk.Tk):
         self._save_trial_links(pruned)
         return removed
 
+    def clear_trial_events(self, trial_id: str, *, confirm: bool = True) -> int:
+        """Remove every planned event attached to one trial (live, upcoming, past)."""
+        events = core.trial_events(self._trial_links, trial_id)
+        if not events:
+            return 0
+        if confirm:
+            snapshot = self._trial_links.get(trial_id) or {}
+            name = str(snapshot.get("name") or trial_id)
+            plural = "" if len(events) == 1 else "s"
+            confirmed = messagebox.askyesno(
+                "Clear all events",
+                f"Remove all {len(events)} planned event{plural} from “{name}”?",
+                parent=self,
+            )
+            if not confirmed:
+                return 0
+        links = self._trial_links
+        for occurrence_key in events:
+            links = core.unlink_trial_event(links, trial_id, occurrence_key)
+        self._save_trial_links(links)
+        return len(events)
+
     def _apply_occurrence_trials(
         self, occurrence_key: str, selected: dict[str, tuple[str, str]]
     ) -> None:
@@ -2245,6 +2267,20 @@ class App(tk.Tk):
             ).pack(anchor="w")
             return
         live, upcoming, past = self._group_trial_events(events, now)
+        events_header = ttk.Frame(events_frame, style="Card.TFrame")
+        events_header.pack(fill="x", pady=(0, 2))
+        ttk.Label(
+            events_header,
+            text=f"PLANNED EVENTS ({len(events)})",
+            style="CardMuted.TLabel",
+        ).pack(side="left")
+        ttk.Button(
+            events_header,
+            text="Clear all events",
+            style="Card.TButton",
+            command=lambda item=trial: self.clear_trial_events(item.id),
+            takefocus=False,
+        ).pack(side="right")
         for occurrence_key in live:
             self._build_trial_event_row(events_frame, trial.id, occurrence_key, now)
         self._build_trial_event_group(events_frame, trial.id, "upcoming", upcoming, now)

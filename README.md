@@ -37,7 +37,10 @@ to each trial (and seeing the trials on each event card).
   and a ✕ to unlink); to keep the cards compact only events that are running
   right now are shown by default — highlighted with a green `LIVE` badge and
   live-green bold text — and each card has `▸ Show upcoming (N)` and `▸ Show
-  past (N)` toggle buttons (`▾ Hide … (N)` when open) for the rest.
+  past (N)` toggle buttons (`▾ Hide … (N)` when open) for the rest. Trials
+  with planned events also show a `PLANNED EVENTS (N)` header with a **Clear
+  all events** button that removes every event of that one trial (with a
+  confirmation).
 - **Event ↔ trial planning (both ways)** — every Schedule / Live now card has
   a `⚑ Trial…` button to tick which weekly trials that slot is planned for,
   and shows attached trials as chips (`⚑ Damage ARC using Hairpin` +
@@ -269,7 +272,11 @@ feed), keeping the expanded/collapsed state while the app is open. When
 attached events have
 ended (or left the API window of their region) the Trials tab offers a **Clear
 ended events (N)** button that removes those stale links from all trials after
-a confirmation; upcoming events of other regions are kept. Links are stored in
+a confirmation; upcoming events of other regions are kept. Each trial card
+that has planned events has its own **Clear all events** button (in the
+`PLANNED EVENTS (N)` header of the events list) which removes every link of
+that trial after a confirmation — running, upcoming and past/out-of-window
+alike — leaving other trials' plans untouched. Links are stored in
 `state.json` as
 `"trial_links": { "<trial id>": { "name": …, "image_url": …, "events": [ "<Map>::<Condition>::<start UTC>", … ] } }`
 (the name/image snapshot keeps older-week plans readable after the trial leaves

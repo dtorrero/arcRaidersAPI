@@ -594,6 +594,61 @@ class UiTests(unittest.TestCase):
         state = store.load_state()
         self.assertEqual(state["trial_links"][hairpin.id]["events"], [keep_key])
 
+    def test_clear_all_events_button_clears_only_that_trial(self):
+        hairpin = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
+        bastion = next(t for t in self.app._trials_feed.active if t.trial_id == "bastion")
+        now = self.app._now()
+        upcoming = core.apply_filters(self.app._occurrences, core.Filters(), now)
+        self.assertGreaterEqual(len(upcoming), 2)
+        first_key = upcoming[0].key
+        second_key = upcoming[1].key
+        missing_key = "Spaceport::Ceasefire::2026-12-16T01:00:00Z"
+        links = core.link_trial_event({}, hairpin, first_key)
+        links = core.link_trial_event(links, hairpin, second_key)
+        links = core.link_trial_event(links, hairpin, missing_key)
+        links = core.link_trial_event(links, bastion, first_key)
+        self.app._save_trial_links(links)
+        self.app._notebook.select(3)
+        self.app.update()
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("PLANNED EVENTS (3)", joined)
+        self.assertIn("PLANNED EVENTS (1)", joined)
+        clear_buttons = [
+            button
+            for button in self._buttons(self.app._trials_body)
+            if button.cget("text") == "Clear all events"
+        ]
+        self.assertEqual(len(clear_buttons), 2)
+
+        with mock.patch.object(ui.messagebox, "askyesno", return_value=False) as ask:
+            self.assertEqual(self.app.clear_trial_events(hairpin.id), 0)
+            ask.assert_called_once()
+        self.assertEqual(
+            set(core.trial_events(self.app._trial_links, hairpin.id)),
+            {first_key, second_key, missing_key},
+        )
+
+        with mock.patch.object(ui.messagebox, "askyesno", return_value=True):
+            clear_buttons[0].invoke()
+        self.app.update()
+        self.assertEqual(core.trial_events(self.app._trial_links, hairpin.id), [])
+        self.assertEqual(core.trial_events(self.app._trial_links, bastion.id), [first_key])
+        state = store.load_state()
+        self.assertNotIn(hairpin.id, state["trial_links"])
+        self.assertEqual(state["trial_links"][bastion.id]["events"], [first_key])
+        remaining = [
+            button
+            for button in self._buttons(self.app._trials_body)
+            if button.cget("text") == "Clear all events"
+        ]
+        self.assertEqual(len(remaining), 1)
+        joined = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("No events planned yet", joined)
+        self.assertNotIn("PLANNED EVENTS (3)", joined)
+
+        self.assertEqual(self.app.clear_trial_events(bastion.id, confirm=False), 1)
+        self.assertEqual(self.app.clear_trial_events(bastion.id, confirm=False), 0)
+
     def test_event_picker_select_all_respects_the_search(self):
         trial = next(t for t in self.app._trials_feed.active if t.trial_id == "hairpin")
         now = self.app._now()
