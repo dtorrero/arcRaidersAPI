@@ -8,6 +8,7 @@ helpers such as ``configure_process``).
 
 from __future__ import annotations
 
+import base64
 import os
 import subprocess
 import sys
@@ -148,18 +149,30 @@ def shortcut_script(
     return "; ".join(parts)
 
 
+def powershell_command(script: str) -> list[str]:
+    """``powershell.exe`` invocation for ``script`` using ``-EncodedCommand``.
+
+    Passing the script through ``-Command`` lets Python's Windows argv quoting
+    escape the embedded double quotes in a way Windows PowerShell 5.1 parses
+    differently; the UTF-16LE/base64 ``-EncodedCommand`` form avoids all
+    command-line quoting problems.
+    """
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return [
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        encoded,
+    ]
+
+
 def run_script(script: str) -> None:
     """Default runner: execute the PowerShell snippet without a profile."""
     subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ],
+        powershell_command(script),
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

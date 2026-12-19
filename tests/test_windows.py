@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import tempfile
 import unittest
 from pathlib import Path
@@ -102,6 +103,26 @@ class WindowsPathTests(unittest.TestCase):
     def test_configure_process_is_noop_off_windows(self):
         with mock.patch.object(windows, "is_windows", return_value=False):
             windows.configure_process()
+
+    def test_powershell_command_encodes_the_script(self):
+        quoted_path = chr(34) + "C:" + chr(92) + "my app" + chr(92) + "main.py" + chr(34)
+        script = "$sc.Arguments = '" + quoted_path + "'; $sc.Save()"
+        command = windows.powershell_command(script)
+        self.assertEqual(command[0], "powershell")
+        self.assertIn("-EncodedCommand", command)
+        encoded = command[command.index("-EncodedCommand") + 1]
+        decoded = base64.b64decode(encoded).decode("utf-16-le")
+        self.assertEqual(decoded, script)
+        with mock.patch.object(windows.subprocess, "run") as run:
+            windows.run_script(script)
+        run.assert_called_once()
+        called = run.call_args.args[0]
+        self.assertEqual(
+            base64.b64decode(called[called.index("-EncodedCommand") + 1]).decode(
+                "utf-16-le"
+            ),
+            script,
+        )
 
 
 class WindowsInstallTests(unittest.TestCase):

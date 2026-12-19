@@ -42,7 +42,7 @@ class DesktopEntryTests(unittest.TestCase):
 
     def test_default_exec_command_uses_absolute_paths(self):
         command = desktop.default_exec_command("/opt/app")
-        self.assertEqual(command[1], "/opt/app/main.py")
+        self.assertEqual(Path(command[1]), Path("/opt/app") / "main.py")
         self.assertTrue(command[0])
 
 
@@ -91,7 +91,8 @@ class InstallTests(unittest.TestCase):
         )
         text = target_desktop.read_text(encoding="utf-8")
         self.assertIn("Exec=", text)
-        self.assertIn(str(desktop.project_root() / "main.py"), text)
+        exec_main = desktop.quote_exec_arg(str(desktop.project_root() / "main.py"))
+        self.assertIn(exec_main, text)
         self.assertIn("Icon=arcraiders-conditions", text)
         self.assertTrue(target_icon.read_bytes().startswith(b"\x89PNG"))
         self.assertEqual(self.commands, [])
