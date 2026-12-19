@@ -1020,7 +1020,9 @@ class UiTests(unittest.TestCase):
 
         first_width = assert_single_row()
         first_available = self.app._summary_rendered_width
-        self.app.geometry("1024x800")
+        # Smaller than any CI desktop (Windows runners clamp windows to their
+        # 1024x768 screen, so resizing to 1024 would keep the same width).
+        self.app.geometry("900x700")
         self._pump(self.app, 0.6)
         self.assertLess(self.app._summary_rendered_width, first_available)
         second_width = assert_single_row()
