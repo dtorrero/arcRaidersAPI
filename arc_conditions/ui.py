@@ -15,7 +15,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Sequence
 
-from . import api, core, store, trial_images
+from . import api, core, resource_path, store, trial_images, updates, windows
 
 COLORS = {
     "bg": "#14171d",
@@ -663,6 +663,20 @@ class App(tk.Tk):
     # A failed automatic refresh retries sooner than the next hour boundary.
     RETRY_REFRESH_SECONDS = 60
 
+    @staticmethod
+    def _initial_window_geometry(
+        screen_width: int, screen_height: int
+    ) -> tuple[int, int, int, int]:
+        """Startup ``(width, height, min_width, min_height)`` that fits the screen."""
+        default_width, default_height = 1300, 900
+        min_width, min_height = 1020, 640
+        if screen_width >= default_width and screen_height >= default_height:
+            width, height = default_width, default_height
+        else:
+            width = min(default_width, max(640, int(screen_width) - 60))
+            height = min(default_height, max(480, int(screen_height) - 90))
+        return width, height, min(min_width, width), min(min_height, height)
+
     def __init__(
         self,
         *,
@@ -670,12 +684,22 @@ class App(tk.Tk):
         trials_fetcher: Callable[..., dict[str, Any]] | None = None,
         autostart: bool = True,
     ) -> None:
+        # Windows: per-monitor DPI awareness + taskbar AppUserModelID (no-op elsewhere).
+        windows.configure_process()
         # A unique WM_CLASS keeps the window from being matched to the desktop
         # entries of other Tk apps (Tk's default class is the generic "Tk").
         super().__init__(baseName="arcraiders-conditions", className="arcraiders-conditions")
         self.title("Arc Raiders · Map Conditions")
-        self.geometry("1300x900")
-        self.minsize(1020, 640)
+        if windows.is_windows():
+            # Small screens / high-DPI laptops: keep the startup window on-screen.
+            width, height, min_width, min_height = self._initial_window_geometry(
+                self.winfo_screenwidth(), self.winfo_screenheight()
+            )
+            self.geometry(f"{width}x{height}")
+            self.minsize(min_width, min_height)
+        else:
+            self.geometry("1300x900")
+            self.minsize(1020, 640)
         self.configure(bg=COLORS["bg"])
         self.rowconfigure(1, weight=1)
         self.columnconfigure(1, weight=1)
@@ -728,6 +752,12 @@ class App(tk.Tk):
         self._dirty = {name: True for name in TAB_NAMES}
         self._current_tab = "live"
         self._search_job: str | None = None
+        self._header: ttk.Frame | None = None
+        self._skipped_update: str | None = self._state.get("skipped_update")
+        self._update_queue: queue.Queue[updates.UpdateInfo | None] = queue.Queue()
+        self._update_poll_job: str | None = None
+        self._update_banner: ttk.Frame | None = None
+        self._update_available: updates.UpdateInfo | None = None
 
         self._fetch_queue: queue.Queue[
             tuple[
@@ -760,7 +790,7 @@ class App(tk.Tk):
             self.after(50, self._startup)
 
     def destroy(self) -> None:
-        for attribute in ("_summary_resize_job", "_search_job"):
+        for attribute in ("_summary_resize_job", "_search_job", "_update_poll_job"):
             job = getattr(self, attribute, None)
             if job is not None:
                 try:
@@ -774,7 +804,7 @@ class App(tk.Tk):
     # ------------------------------------------------------------------ setup
 
     def _set_window_icon(self) -> None:
-        icon_path = Path(__file__).resolve().parent / "assets" / "icon.png"
+        icon_path = resource_path("assets", "icon.png")
         if not icon_path.exists():
             return
         try:
@@ -879,10 +909,18 @@ class App(tk.Tk):
         style.configure("Live.Horizontal.TProgressbar", troughcolor=COLORS["card_alt"], background=COLORS["live"], bordercolor=COLORS["card"], lightcolor=COLORS["live"], darkcolor=COLORS["live"], thickness=8)
         style.configure("TScrollbar", background=COLORS["card"], troughcolor=COLORS["bg"], bordercolor=COLORS["bg"], arrowcolor=COLORS["muted"], lightcolor=COLORS["card"], darkcolor=COLORS["card"], gripcount=0)
         style.map("TScrollbar", background=[("active", COLORS["border"])])
+        style.configure("UpdateBanner.TFrame", background=COLORS["accent"])
+        style.configure(
+            "UpdateBanner.TLabel",
+            background=COLORS["accent"],
+            foreground="#1c1400",
+            font=self._font_bold,
+        )
 
     def _build_header(self) -> None:
         header = ttk.Frame(self, padding=(16, 12, 16, 6))
         header.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self._header = header
         header.columnconfigure(0, weight=1)
         title_row = ttk.Frame(header)
         title_row.grid(row=0, column=0, sticky="ew")
@@ -1097,6 +1135,76 @@ class App(tk.Tk):
         self._poll_fetch_queue()
         self._schedule_tick()
         self.refresh(force=False)
+        self._start_update_check()
+
+    def _start_update_check(self) -> None:
+        """Ask GitHub Releases for a newer build in the background (Windows)."""
+        if not updates.check_enabled():
+            return
+        worker = threading.Thread(target=self._update_worker, daemon=True)
+        worker.start()
+        self._update_poll_job = self.after(500, self._poll_update_queue)
+
+    def _update_worker(self) -> None:
+        self._update_queue.put(updates.fetch_latest_release())
+
+    def _poll_update_queue(self) -> None:
+        self._update_poll_job = None
+        try:
+            info = self._update_queue.get_nowait()
+        except queue.Empty:
+            self._update_poll_job = self.after(500, self._poll_update_queue)
+            return
+        self._maybe_show_update(info)
+
+    def _maybe_show_update(self, info: updates.UpdateInfo | None) -> None:
+        if info is None or not updates.is_newer(
+            info.version, updates.current_version()
+        ):
+            return
+        if self._skipped_update == info.version:
+            return
+        self._show_update_banner(info)
+
+    def _show_update_banner(self, info: updates.UpdateInfo) -> None:
+        self._dismiss_update_banner()
+        header = self._header
+        if header is None:
+            return
+        banner = ttk.Frame(header, style="UpdateBanner.TFrame", padding=(10, 4))
+        banner.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        ttk.Label(
+            banner,
+            text=(
+                f"Update available: v{info.version} "
+                f"(you have v{updates.current_version()})"
+            ),
+            style="UpdateBanner.TLabel",
+        ).pack(side="left")
+        ttk.Button(banner, text="✕", width=3, command=self._dismiss_update).pack(
+            side="right"
+        )
+        ttk.Button(
+            banner,
+            text="Download",
+            command=lambda item=info: self._open_link(
+                item.download_url or item.page_url
+            ),
+        ).pack(side="right", padx=(0, 6))
+        self._update_banner = banner
+        self._update_available = info
+
+    def _dismiss_update(self) -> None:
+        if self._update_available is not None:
+            self._skipped_update = self._update_available.version
+            self._state["skipped_update"] = self._skipped_update
+            self._save_state()
+        self._dismiss_update_banner()
+
+    def _dismiss_update_banner(self) -> None:
+        if self._update_banner is not None:
+            self._update_banner.destroy()
+            self._update_banner = None
 
     def refresh(self, *, force: bool = False) -> None:
         if self._loading:

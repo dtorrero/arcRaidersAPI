@@ -1,9 +1,12 @@
-"""KDE/GNOME application-menu entry (.desktop file + icon) for this app.
+"""Application-menu entry installer for this app (Linux and Windows).
 
 ``python3 main.py --install-menu-entry`` writes
 ``~/.local/share/applications/arcraiders-conditions.desktop`` plus the icon into
 ``~/.local/share/icons/hicolor/64x64/apps/`` and rebuilds the KDE menu cache so
-the entry shows up as “Arc Raiders Conditions”.
+the entry shows up as “Arc Raiders Conditions” on Linux.  On Windows the call
+is routed to :mod:`arc_conditions.windows`, which creates a Start-Menu shortcut
+(``Arc Raiders Conditions.lnk``).  The frozen Windows build normally gets its
+shortcut from the Inno Setup installer instead.
 """
 
 from __future__ import annotations
@@ -14,6 +17,8 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
+
+from . import windows
 
 DESKTOP_FILE_NAME = "arcraiders-conditions.desktop"
 ICON_NAME = "arcraiders-conditions"
@@ -51,6 +56,9 @@ def icon_path(env: Mapping[str, str] | None = None, home: str | None = None) -> 
 
 
 def project_root() -> Path:
+    """Directory holding main.py (or the frozen executable when bundled)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
 
 
@@ -151,12 +159,16 @@ def install_menu_entry(
     refresh: bool = True,
     runner: Runner | None = None,
     which: Which | None = None,
+    platform: str | None = None,
 ) -> list[Path]:
-    """Create the .desktop file and icon for the current user.
+    """Create the application-menu entry for the current user.
 
-    Returns the paths that were written (the desktop file and, when present
-    in the project, the icon).
+    Linux: ``.desktop`` file + icon (XDG).  Windows: Start-Menu ``.lnk``
+    shortcut created through PowerShell (see :mod:`arc_conditions.windows`).
+    Returns the paths that were written.
     """
+    if windows.is_windows(platform):
+        return windows.install_shortcut(env=env, home=home, root=root, runner=runner)
     base = Path(root) if root is not None else project_root()
     entry = desktop_entry(default_exec_command(base), base)
     target_desktop = desktop_file_path(env=env, home=home)
@@ -186,8 +198,11 @@ def uninstall_menu_entry(
     refresh: bool = True,
     runner: Runner | None = None,
     which: Which | None = None,
+    platform: str | None = None,
 ) -> list[Path]:
-    """Remove the installed .desktop file and icon; returns removed paths."""
+    """Remove the installed menu entry; returns the removed paths."""
+    if windows.is_windows(platform):
+        return windows.uninstall_shortcut(env=env, home=home)
     removed: list[Path] = []
     for target in (desktop_file_path(env=env, home=home), icon_path(env=env, home=home)):
         try:
@@ -202,7 +217,14 @@ def uninstall_menu_entry(
     return removed
 
 
-def is_menu_entry_installed(*, env: Mapping[str, str] | None = None, home: str | None = None) -> bool:
+def is_menu_entry_installed(
+    *,
+    env: Mapping[str, str] | None = None,
+    home: str | None = None,
+    platform: str | None = None,
+) -> bool:
+    if windows.is_windows(platform):
+        return windows.is_shortcut_installed(env=env, home=home)
     target = desktop_file_path(env=env, home=home)
     try:
         return target.is_file() and target.stat().st_size > 0

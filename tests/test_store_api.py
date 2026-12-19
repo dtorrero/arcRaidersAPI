@@ -6,8 +6,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from arc_conditions import api, core, store, trial_images
+from arc_conditions import api, core, resource_path, store, trial_images
 
 
 class StoreTests(unittest.TestCase):
@@ -622,6 +623,45 @@ class TrialImageTests(unittest.TestCase):
         self.assertIsNone(cache.get("", (20, 20)))
         self.assertIsNone(cache.get("https://static.example/missing.webp", (20, 20)))
         self.assertIsInstance(trial_images.pillow_available(), bool)
+
+
+class SkippedUpdateTests(unittest.TestCase):
+    def test_default_and_sanitize(self):
+        self.assertIsNone(store.default_state()["skipped_update"])
+        self.assertIsNone(store.sanitize_state({})["skipped_update"])
+        self.assertEqual(
+            store.sanitize_state({"skipped_update": " 1.2.3 "})["skipped_update"],
+            "1.2.3",
+        )
+        self.assertIsNone(store.sanitize_state({"skipped_update": 42})["skipped_update"])
+        self.assertIsNone(store.sanitize_state({"skipped_update": "   "})["skipped_update"])
+
+
+class ResourcePathTests(unittest.TestCase):
+    def test_source_path_points_at_package_assets(self):
+        icon = resource_path("assets", "icon.png")
+        self.assertTrue(icon.exists())
+        self.assertEqual(icon.parts[-2:], ("assets", "icon.png"))
+
+    def test_frozen_path_uses_meipass(self):
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bundled = base / "arc_conditions" / "assets"
+            bundled.mkdir(parents=True)
+            (bundled / "icon.png").write_bytes(b"png")
+            with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(
+                sys, "_MEIPASS", str(base), create=True
+            ):
+                self.assertEqual(resource_path("assets", "icon.png"), bundled / "icon.png")
+            with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(
+                sys, "_MEIPASS", str(base / "missing"), create=True
+            ), mock.patch.object(sys, "executable", str(base / "app.exe")):
+                self.assertEqual(
+                    resource_path("assets", "icon.png"),
+                    base / "missing" / "arc_conditions" / "assets" / "icon.png",
+                )
 
 
 if __name__ == "__main__":

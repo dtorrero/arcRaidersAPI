@@ -51,7 +51,10 @@ class InstallTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
-        self.env = {"XDG_DATA_HOME": str(self.root / "share")}
+        self.env = {
+            "XDG_DATA_HOME": str(self.root / "share"),
+            "APPDATA": str(self.root / "roaming"),
+        }
         self.home = str(self.root / "home")
         self.commands: list[list[str]] = []
 
@@ -77,11 +80,15 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(fallback, self.root / "home" / ".local" / "share" / "applications")
 
     def test_install_writes_desktop_file_and_icon(self):
-        written = desktop.install_menu_entry(env=self.env, home=self.home, refresh=False)
+        written = desktop.install_menu_entry(
+            env=self.env, home=self.home, refresh=False, platform="linux"
+        )
         target_desktop = desktop.desktop_file_path(env=self.env, home=self.home)
         target_icon = desktop.icon_path(env=self.env, home=self.home)
         self.assertEqual(written, [target_desktop, target_icon])
-        self.assertTrue(desktop.is_menu_entry_installed(env=self.env, home=self.home))
+        self.assertTrue(
+            desktop.is_menu_entry_installed(env=self.env, home=self.home, platform="linux")
+        )
         text = target_desktop.read_text(encoding="utf-8")
         self.assertIn("Exec=", text)
         self.assertIn(str(desktop.project_root() / "main.py"), text)
@@ -93,6 +100,7 @@ class InstallTests(unittest.TestCase):
         installed = desktop.install_menu_entry(
             env=self.env,
             home=self.home,
+            platform="linux",
             runner=self.runner,
             which=lambda tool: (
                 "/usr/bin/" + tool
@@ -118,19 +126,34 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.commands, [])
 
     def test_uninstall_removes_files_and_is_idempotent(self):
-        desktop.install_menu_entry(env=self.env, home=self.home, refresh=False)
+        desktop.install_menu_entry(
+            env=self.env, home=self.home, refresh=False, platform="linux"
+        )
         removed = desktop.uninstall_menu_entry(
-            env=self.env, home=self.home, runner=self.runner, which=lambda tool: None
+            env=self.env,
+            home=self.home,
+            runner=self.runner,
+            which=lambda tool: None,
+            platform="linux",
         )
         self.assertEqual(len(removed), 2)
-        self.assertFalse(desktop.is_menu_entry_installed(env=self.env, home=self.home))
+        self.assertFalse(
+            desktop.is_menu_entry_installed(env=self.env, home=self.home, platform="linux")
+        )
         self.assertEqual(
-            desktop.uninstall_menu_entry(env=self.env, home=self.home, refresh=False), []
+            desktop.uninstall_menu_entry(
+                env=self.env, home=self.home, refresh=False, platform="linux"
+            ),
+            [],
         )
 
     def test_cli_flags_install_and_uninstall(self):
         with mock.patch.dict(
-            os.environ, {"XDG_DATA_HOME": self.env["XDG_DATA_HOME"]}
+            os.environ,
+            {
+                "XDG_DATA_HOME": self.env["XDG_DATA_HOME"],
+                "APPDATA": self.env["APPDATA"],
+            },
         ), mock.patch.object(desktop, "_run_quiet"), contextlib.redirect_stdout(
             io.StringIO()
         ):

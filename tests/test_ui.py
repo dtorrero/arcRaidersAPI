@@ -15,7 +15,7 @@ from unittest import mock
 import tkinter as tk
 from tkinter import ttk
 
-from arc_conditions import core, store, trial_images, ui
+from arc_conditions import core, store, trial_images, ui, updates
 
 UTC = timezone.utc
 
@@ -37,8 +37,14 @@ HAS_DISPLAY = _display_available()
 class UiTests(unittest.TestCase):
     def setUp(self):
         self._config = tempfile.TemporaryDirectory(prefix="arc-ui-test-")
-        self._old_xdg = os.environ.get("XDG_CONFIG_HOME")
+        self._old_env = {
+            key: os.environ.get(key)
+            for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "APPDATA", "LOCALAPPDATA")
+        }
         os.environ["XDG_CONFIG_HOME"] = self._config.name
+        os.environ["XDG_CACHE_HOME"] = self._config.name
+        os.environ["APPDATA"] = self._config.name
+        os.environ["LOCALAPPDATA"] = self._config.name
         self.addCleanup(self._restore_env)
         self.moment = datetime.now(UTC)
         self.payload = self._make_payload()
@@ -52,12 +58,18 @@ class UiTests(unittest.TestCase):
         self.app._on_fetch_done(self.payload, None, self.trials_payload, None)
         self.app.update()
         self.app.update_idletasks()
+        # The Windows build clamps the startup window to small screens; tests
+        # assume the standard 1300x900 layout, so force it when clamped.
+        if self.app.winfo_width() < 1300 or self.app.winfo_height() < 900:
+            self.app.geometry("1300x900")
+            self.app.update()
 
     def _restore_env(self) -> None:
-        if self._old_xdg is None:
-            os.environ.pop("XDG_CONFIG_HOME", None)
-        else:
-            os.environ["XDG_CONFIG_HOME"] = self._old_xdg
+        for key, value in self._old_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
         self._config.cleanup()
 
     def _destroy_app(self) -> None:
@@ -1013,6 +1025,73 @@ class UiTests(unittest.TestCase):
         self.assertLess(self.app._summary_rendered_width, first_available)
         second_width = assert_single_row()
         self.assertLess(second_width, first_width)
+
+    def test_initial_window_geometry_fits_screen(self):
+        geometry = ui.App._initial_window_geometry
+        self.assertEqual(geometry(1920, 1080), (1300, 900, 1020, 640))
+        self.assertEqual(geometry(1440, 900), (1300, 900, 1020, 640))
+        self.assertEqual(geometry(1366, 768), (1300, 678, 1020, 640))
+        self.assertEqual(geometry(1092, 614), (1032, 524, 1020, 524))
+        self.assertEqual(geometry(800, 600), (740, 510, 740, 510))
+
+    def test_update_banner_shows_for_newer_release_and_opens_download(self):
+        info = updates.UpdateInfo(
+            version="9.9.9",
+            tag="v9.9.9",
+            page_url="https://example.test/release",
+            download_url="https://example.test/setup.exe",
+        )
+        self.app._maybe_show_update(info)
+        self.app.update()
+        banner = self.app._update_banner
+        self.assertIsNotNone(banner)
+        joined = " ".join(self._texts(banner))
+        self.assertIn("Update available: v9.9.9", joined)
+        download = [b for b in self._buttons(banner) if b.cget("text") == "Download"]
+        self.assertEqual(len(download), 1)
+        with mock.patch.object(ui.webbrowser, "open") as browser:
+            download[0].invoke()
+            browser.assert_called_once_with("https://example.test/setup.exe")
+
+    def test_update_banner_ignores_same_older_or_missing_versions(self):
+        same = updates.UpdateInfo(
+            version=updates.current_version(), tag="", page_url="u", download_url=None
+        )
+        older = updates.UpdateInfo(
+            version="0.1.0", tag="v0.1.0", page_url="u", download_url=None
+        )
+        self.app._maybe_show_update(same)
+        self.app._maybe_show_update(older)
+        self.app._maybe_show_update(None)
+        self.assertIsNone(self.app._update_banner)
+
+    def test_update_banner_dismiss_persists_skipped_version(self):
+        info = updates.UpdateInfo(
+            version="9.9.9", tag="v9.9.9", page_url="u", download_url=None
+        )
+        self.app._maybe_show_update(info)
+        self.app.update()
+        banner = self.app._update_banner
+        self.assertIsNotNone(banner)
+        dismiss = [b for b in self._buttons(banner) if b.cget("text") == "✕"]
+        self.assertEqual(len(dismiss), 1)
+        dismiss[0].invoke()
+        self.app.update()
+        self.assertIsNone(self.app._update_banner)
+        self.assertEqual(store.load_state()["skipped_update"], "9.9.9")
+        self.app._maybe_show_update(info)
+        self.assertIsNone(self.app._update_banner)
+
+    def test_update_check_runs_in_background_when_enabled(self):
+        info = updates.UpdateInfo(
+            version="9.9.9", tag="v9.9.9", page_url="u", download_url=None
+        )
+        with mock.patch.object(updates, "check_enabled", return_value=True), mock.patch.object(
+            updates, "fetch_latest_release", return_value=info
+        ):
+            self.app._start_update_check()
+            self._pump(self.app, 0.8)
+        self.assertIsNotNone(self.app._update_banner)
 
     def test_summary_tab_error_state_when_feed_missing(self):
         def failing(**kwargs):

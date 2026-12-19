@@ -29,6 +29,7 @@ def default_state() -> dict[str, Any]:
         "notes": {},
         "trial_links": {},
         "trial_points": {},
+        "skipped_update": None,
         "filters": Filters().to_dict(),
     }
 
@@ -160,6 +161,9 @@ def sanitize_state(raw: Any) -> dict[str, Any]:
         state["notes"] = clean_notes
     state["trial_links"] = _sanitize_trial_links(raw.get("trial_links"))
     state["trial_points"] = _sanitize_trial_points(raw.get("trial_points"))
+    skipped_update = raw.get("skipped_update")
+    if isinstance(skipped_update, str) and skipped_update.strip():
+        state["skipped_update"] = skipped_update.strip()
     state["filters"] = Filters.from_dict(raw.get("filters")).to_dict()
     return state
 
