@@ -5,3 +5,6 @@ __pycache__/
 venv/
 .pytest_cache/
 .mypy_cache/
+build/
+dist/
+packaging/windows/output/

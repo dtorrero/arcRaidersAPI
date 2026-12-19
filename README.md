@@ -90,8 +90,12 @@ to each trial (and seeing the trials on each event card).
 
 ## Requirements
 
-- Python 3.10 or newer with `tkinter` (on Linux often a separate package, e.g.
-  `python3-tk`; Windows/macOS Python installers include it).
+- **Windows**: download the prebuilt installer from
+  [GitHub Releases](https://github.com/dtorrero/arcRaidersAPI/releases/latest)
+  — it bundles Python, Tcl/Tk and Pillow, so nothing else needs installing.
+- **From source**: Python 3.10 or newer with `tkinter` (on Linux often a
+  separate package, e.g. `python3-tk`; Windows/macOS Python installers include
+  it).
 - No required third-party packages — only the standard library (`urllib`,
   `tkinter`, `json`, `unittest`, …).
 - Optional: **Pillow** (`pip install pillow`) to show weekly-trial thumbnails
@@ -101,8 +105,8 @@ to each trial (and seeing the trials on each event card).
 ## Run
 
 ```bash
-python3 main.py                          # start the app
-python3 main.py --install-menu-entry     # add “Arc Raiders Conditions” to the KDE/GNOME menu
+python3 main.py                          # start the app (Windows: py -3 main.py)
+python3 main.py --install-menu-entry     # add “Arc Raiders Conditions” to the KDE/GNOME menu / Windows Start menu
 python3 main.py --uninstall-menu-entry   # remove the menu entry again
 ```
 
@@ -147,6 +151,44 @@ The installer writes (honouring `$XDG_DATA_HOME` when set):
 - `~/.local/share/icons/hicolor/64x64/apps/arcraiders-conditions.png`
 - and rebuilds the KDE/GNOME caches (`kbuildsycoca6`/`kbuildsycoca5`,
   `update-desktop-database`) so the entry shows up immediately.
+
+### Windows: installer, bundle and updates
+
+The Windows release is a self-contained **PyInstaller + Inno Setup** bundle
+built by GitHub Actions (everything for it lives in `packaging/windows/`, the
+Windows-only runtime code in `arc_conditions/windows.py` and
+`arc_conditions/updates.py`):
+
+- **Install** — download `ArcRaidersConditions-Setup-<version>.exe` from
+  [Releases](https://github.com/dtorrero/arcRaidersAPI/releases/latest) and run
+  it. Per-user install without admin rights into
+  `%LOCALAPPDATA%\Programs\ArcRaidersConditions`, with a Start-Menu shortcut
+  `Arc Raiders Conditions` (optional desktop shortcut) and an uninstaller in
+  *Apps & features*. No Python, pip or other packages are needed on the PC.
+- **Portable** — the `dist\ArcRaidersConditions\` folder from the CI artifact
+  runs directly with `ArcRaidersConditions.exe` (state still lives in
+  `%APPDATA%` / `%LOCALAPPDATA%`).
+- **Updates** — the installer uses a fixed AppId, so a newer setup upgrades an
+  existing install in place (running app closed automatically, Start-Menu
+  shortcut replaced, no uninstall needed). User data in `%APPDATA%` and the
+  image cache in `%LOCALAPPDATA%\arcraiders-map-conditions\` are untouched.
+  Windows builds also check `releases/latest` once at startup in the background
+  and show a slim banner “Update available: vX.Y.Z — Download / ✕” when a newer
+  release exists; **Download** opens the release asset and **✕** remembers the
+  skipped version (`skipped_update` in `state.json`).
+- **Polish** — per-monitor DPI awareness, an explicit AppUserModelID so the
+  taskbar shows the app icon, and a startup window clamped to the logical screen
+  size.
+- **Source runs** — `py -3 main.py` works with the python.org installer
+  (`py -m pip install pillow` for artwork). `py -3 main.py
+  `--install-menu-entry` creates
+  `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Arc Raiders Conditions.lnk`
+  via PowerShell (`pythonw.exe`, no
+  console window) and `--uninstall-menu-entry` removes it.
+- **Releasing** — bump `__version__` in `arc_conditions/__init__.py`, then
+  `git tag vX.Y.Z && git push origin main --tags`; CI checks the tag matches the
+  version and attaches `ArcRaidersConditions-Setup-X.Y.Z.exe` to the GitHub
+  Release. Local build steps are in `packaging/windows/README.md`.
 
 ## What the API gives us
 
@@ -326,14 +368,23 @@ arc_conditions/
   core.py                   pure logic: parsing, region guess, filters, slots, formatting,
                             filter summaries, trials + trial/event link helpers
   store.py                  JSON persistence (favorites, notes, trial links, filters, region)
-  desktop.py                KDE/GNOME menu entry installer (.desktop file + icon + cache refresh)
+  desktop.py                menu-entry installer (Linux .desktop file + icon + cache refresh;
+                            Windows calls are routed to windows.py)
+  windows.py                Windows-only helpers: DPI/AppUserModelID, Start-Menu shortcut
+  updates.py                update check against the GitHub Releases API
   trial_images.py           trial image download/cache, Pillow thumbnails and the
-                            score-over-artwork overlay (glyph detection, font)
+                            score-over-artwork overlay (glyph detection, stroke digits,
+                            gold stars)
   ui.py                     tkinter UI (Live now / Schedule / Saved ★ / Trials ⚑, dialogs)
   assets/icon.png           64x64 window icon (also used by the menu entry)
+packaging/windows/          Windows bundle + installer (PyInstaller spec, Inno Setup script,
+                            icon.ico, build notes)
+.github/workflows/          CI: tests (Linux + Windows) and the Windows installer/release build
 tests/
   test_core.py              parsing, region guessing, filters, grouping, formatting
   test_desktop.py           menu-entry rendering, Exec quoting, XDG install/uninstall
+  test_windows.py           Windows shortcut paths/script, pythonw/frozen command, dispatch
+  test_updates.py           version compare + GitHub release parsing
   test_store_api.py         persistence round-trips, corrupt files, API cache/errors
   test_ui.py                display-dependent UI tests (skipped without a display)
 docs/screenshots/           screenshots used in this README
@@ -345,8 +396,9 @@ docs/screenshots/           screenshots used in this README
 python3 -m unittest discover -s tests -t . -v
 ```
 
-- `test_core.py` / `test_store_api.py` / `test_desktop.py` need no display and
-  no network (the API cache tests use a stub opener).
+- `test_core.py` / `test_store_api.py` / `test_desktop.py` / `test_windows.py` /
+  `test_updates.py` need no display and no network (the API cache and update
+  tests use stub openers; the Windows shortcut tests inject a script runner).
 - `test_ui.py` drives the real UI with a stub payload: it checks that every
   filter checkbox is visible and clickable at the default window size, performs
   real clicks to select a map + condition, verifies stars/notes are per
