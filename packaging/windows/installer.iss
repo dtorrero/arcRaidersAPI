@@ -4,7 +4,7 @@
 ; Output: packaging\windows\output\ArcRaidersConditions-Setup-<version>.exe
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.0.1"
 #endif
 
 #define AppName "Arc Raiders Conditions"

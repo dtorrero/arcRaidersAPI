@@ -16,7 +16,7 @@ to install Python or any package.
 | `arcraiders.spec` | PyInstaller spec: one-dir, windowed bundle `dist/ArcRaidersConditions/ArcRaidersConditions.exe` |
 | `installer.iss` | Inno Setup 6 script: per-user installer with Start-Menu shortcut, optional desktop shortcut and uninstaller (in-place upgrades via a fixed AppId) |
 | `icon.ico` | Multi-size Windows icon (16–256 px), generated from `arc_conditions/assets/icon.png` |
-| `requirements-build.txt` | Build-time Python packages (`pillow`, `pyinstaller`) |
+| `requirements-build.txt` | Build-time Python packages (`pillow`, `pyinstaller`, `certifi`) |
 
 ## Build locally (Windows)
 
@@ -25,16 +25,20 @@ Requirements: Python 3.12 x64 from python.org and [Inno Setup 6](https://jrsoftw
 ```powershell
 py -3 -m pip install -r packaging\windows\requirements-build.txt
 py -3 -m PyInstaller packaging\windows\arcraiders.spec --noconfirm
-iscc packaging\windows\installer.iss /DAppVersion=1.0.0
+iscc packaging\windows\installer.iss /DAppVersion=1.0.1
 ```
 
 Outputs:
 
 - `dist\ArcRaidersConditions\` — portable bundle (run `ArcRaidersConditions.exe` directly)
-- `packaging\windows\output\ArcRaidersConditions-Setup-1.0.0.exe` — installer
+- `packaging\windows\output\ArcRaidersConditions-Setup-1.0.1.exe` — installer
 
 `iscc` without `/DAppVersion=…` uses the version defined in the script
-(`1.0.0`); CI passes the version from `arc_conditions.__version__`.
+(`1.0.1`); CI passes the version from `arc_conditions.__version__`.
+
+The bundle embeds `certifi`'s CA bundle (`hiddenimports=["certifi"]`), which
+`arc_conditions/tls.py` adds to the Windows certificate store so HTTPS works
+even on images with an outdated root store.
 
 ## CI (GitHub Actions)
 

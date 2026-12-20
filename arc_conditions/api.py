@@ -9,6 +9,8 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
+from . import tls
+
 API_URL = "https://arcraiders.com/external-api/map-conditions"
 CACHE_TTL = 60.0
 TRIALS_URL = "https://metaforge.app/api/arc-raiders/weekly-trials"
@@ -44,7 +46,7 @@ def _http_get(url: str, timeout: float) -> bytes:
         url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with tls.urlopen(request, timeout=timeout) as response:
             return response.read()
     except urllib.error.HTTPError as exc:
         raise ApiError(f"API returned HTTP {exc.code}: {exc.reason}") from exc

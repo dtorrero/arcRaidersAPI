@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from . import store
+from . import store, tls
 
 USER_AGENT = "arcraiders-conditions-viewer/1.0"
 
@@ -33,7 +33,7 @@ def cache_file(url: str, directory: Path | str | None = None) -> Path:
 
 def _http_get(url: str, timeout: float) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with tls.urlopen(request, timeout=timeout) as response:
         return response.read()
 
 

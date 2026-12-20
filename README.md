@@ -101,6 +101,10 @@ to each trial (and seeing the trials on each event card).
 - Optional: **Pillow** (`pip install pillow`) to show weekly-trial thumbnails
   and draw your points over the trial artwork’s “0” (MetaForge serves WebP,
   which Tk cannot decode); without it the app is fully functional text-only.
+- Optional: **certifi** (`pip install certifi`) adds Mozilla’s CA bundle to the
+  HTTPS trust store (the system store is always used as well). The Windows
+  installer bundles it so HTTPS works even on machines with a stale Windows
+  root store; source runs use the OS store plus certifi when present.
 
 ## Run
 
@@ -179,6 +183,11 @@ Windows-only runtime code in `arc_conditions/windows.py` and
 - **Polish** — per-monitor DPI awareness, an explicit AppUserModelID so the
   taskbar shows the app icon, and a startup window clamped to the logical screen
   size.
+- **HTTPS trust** — the bundle ships Mozilla’s CA bundle (`certifi`) on top of
+  the Windows certificate store (`arc_conditions/tls.py`), so API, trial-image
+  and update requests verify correctly even on fresh/offline Windows images
+  whose root store is missing newer roots (e.g. Let’s Encrypt’s cross-signed
+  chain).
 - **Source runs** — `py -3 main.py` works with the python.org installer
   (`py -m pip install pillow` for artwork). `py -3 main.py
   `--install-menu-entry` creates
@@ -370,6 +379,7 @@ arc_conditions/
   store.py                  JSON persistence (favorites, notes, trial links, filters, region)
   desktop.py                menu-entry installer (Linux .desktop file + icon + cache refresh;
                             Windows calls are routed to windows.py)
+  tls.py                    shared HTTPS trust: OS store + certifi CA bundle, opener
   windows.py                Windows-only helpers: DPI/AppUserModelID, Start-Menu shortcut
   updates.py                update check against the GitHub Releases API
   trial_images.py           trial image download/cache, Pillow thumbnails and the
@@ -385,6 +395,7 @@ tests/
   test_desktop.py           menu-entry rendering, Exec quoting, XDG install/uninstall
   test_windows.py           Windows shortcut paths/script, pythonw/frozen command, dispatch
   test_updates.py           version compare + GitHub release parsing
+  test_tls.py               SSL context caching, certifi bundle loading, shared opener
   test_store_api.py         persistence round-trips, corrupt files, API cache/errors
   test_ui.py                display-dependent UI tests (skipped without a display)
 docs/screenshots/           screenshots used in this README
@@ -397,8 +408,9 @@ python3 -m unittest discover -s tests -t . -v
 ```
 
 - `test_core.py` / `test_store_api.py` / `test_desktop.py` / `test_windows.py` /
-  `test_updates.py` need no display and no network (the API cache and update
-  tests use stub openers; the Windows shortcut tests inject a script runner).
+  `test_updates.py` / `test_tls.py` need no display and no network (the API
+  cache, update and TLS tests use stub openers; the Windows shortcut tests
+  inject a script runner).
 - `test_ui.py` drives the real UI with a stub payload: it checks that every
   filter checkbox is visible and clickable at the default window size, performs
   real clicks to select a map + condition, verifies stars/notes are per
