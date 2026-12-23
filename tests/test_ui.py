@@ -1773,6 +1773,189 @@ class UiTests(unittest.TestCase):
         self.assertNotIn("Show past", texts)
 
 
+    # -------------------------------------------------- trial condition rules
+
+    def test_trial_rule_shows_trial_on_matching_schedule_cards(self):
+        trial = self._hairpin_trial()
+        target = self._upcoming_current()
+        rule = {"map": target.map_name, "condition": target.condition_name}
+        self.app.add_trial_rule(trial, rule)
+        self.app.update()
+        self.assertEqual(core.trial_rules(self.app._trial_links, trial.id), [rule])
+        state = store.load_state()
+        entry = state["trial_links"][trial.id]
+        self.assertEqual(entry["trial_id"], "hairpin")
+        self.assertEqual(entry["rules"], [rule])
+        self.assertEqual(entry["events"], [])
+        self.assertIn(trial.id, core.occurrence_trial_ids(self.app._trial_links, target.key))
+        other = next(
+            occ
+            for occ in self.app._occurrences
+            if occ.end > self.app._now()
+            and (occ.map_name, occ.condition_name)
+            != (target.map_name, target.condition_name)
+        )
+        self.assertNotIn(
+            trial.id, core.occurrence_trial_ids(self.app._trial_links, other.key)
+        )
+        self.app._notebook.select(1)
+        self.app.update()
+        schedule_texts = self._texts(self.app._schedule_body)
+        self.assertIn("⚑ Damage ARC using Hairpin", schedule_texts)
+        self.assertIn("⚑ Trials…", schedule_texts)
+        self.app._notebook.select(3)
+        self.app.update()
+        trials_text = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("CONDITION RULES (1)", trials_text)
+        self.assertIn(f"{target.map_name} + {target.condition_name}", trials_text)
+        self.assertIn("Matches", trials_text)
+
+    def test_trial_rule_dialog_adds_and_removes_rules(self):
+        trial = self._hairpin_trial()
+        target = self._upcoming_current()
+        self.app._notebook.select(3)
+        self.app.update()
+        self.app.open_trial_rule_dialog(trial)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        self.assertEqual(dialog._rules, [])
+        expected_map = "Spaceport" if "Spaceport" in dialog._maps else dialog.ANY_MAP
+        self.assertEqual(dialog._map_var.get(), expected_map)
+        self.assertEqual(dialog._condition_var.get(), dialog.ANY_CONDITION)
+        dialog._map_var.set(dialog.ANY_MAP)
+        dialog._on_pick()
+        self.assertTrue(dialog._add_button.instate(["disabled"]))
+        self.assertIsNone(dialog.selected_rule())
+
+        dialog._map_var.set(target.map_name)
+        dialog._condition_var.set(target.condition_name)
+        dialog._on_pick()
+        self.assertTrue(dialog._add_button.instate(["!disabled"]))
+        dialog._add()
+        self.app.update()
+        self.assertEqual(
+            core.trial_rules(self.app._trial_links, trial.id),
+            [{"map": target.map_name, "condition": target.condition_name}],
+        )
+        self.assertEqual(len(dialog._rules), 1)
+        dialog._on_pick()
+        self.assertTrue(dialog._add_button.instate(["disabled"]))
+        self.assertIn(
+            trial.id, core.occurrence_trial_ids(self.app._trial_links, target.key)
+        )
+
+        dialog._remove({"map": target.map_name, "condition": target.condition_name})
+        self.app.update()
+        self.assertEqual(core.trial_rules(self.app._trial_links, trial.id), [])
+        self.assertNotIn(trial.id, self.app._trial_links)
+        self.assertEqual(dialog._rules, [])
+        dialog._close()
+        self.app.update()
+        self.assertEqual(self._dialogs(), [])
+
+
+    def test_rule_only_trial_survives_event_cleanup(self):
+        trial = self._hairpin_trial()
+        now = self.app._now()
+        live = next(occ for occ in self.app._occurrences if occ.status(now) == "live")
+        ended = next(occ for occ in self.app._occurrences if occ.end <= now)
+        links = core.link_trial_event({}, trial, ended.key)
+        links = core.add_trial_rule(links, trial, {"map": live.map_name})
+        self.app._save_trial_links(links)
+        self.app._notebook.select(3)
+        self.app.update()
+        self.assertIn(
+            "Clear ended events (1)", " ".join(self._texts(self.app._trials_body))
+        )
+        self.assertEqual(self.app.clear_ended_trial_events(confirm=False), 1)
+        self.app.update()
+        self.assertEqual(core.trial_events(self.app._trial_links, trial.id), [])
+        self.assertEqual(
+            core.trial_rules(self.app._trial_links, trial.id),
+            [{"map": live.map_name, "condition": ""}],
+        )
+        trials_text = " ".join(self._texts(self.app._trials_body))
+        self.assertIn("CONDITION RULES (1)", trials_text)
+        self.assertIn("No events planned yet", trials_text)
+
+        upcoming = self._upcoming_current()
+        self.app._save_trial_links(
+            core.link_trial_event(self.app._trial_links, trial, upcoming.key)
+        )
+        self.app.update()
+        self.assertEqual(self.app.clear_trial_events(trial.id, confirm=False), 1)
+        self.app.update()
+        self.assertEqual(core.trial_events(self.app._trial_links, trial.id), [])
+        self.assertEqual(len(core.trial_rules(self.app._trial_links, trial.id)), 1)
+
+    def test_event_card_trial_dialog_shows_and_unticks_rule_matches(self):
+        trial = self._hairpin_trial()
+        target = self._upcoming_current()
+        self.app._save_trial_links(
+            core.add_trial_rule({}, trial, {"condition": target.condition_name})
+        )
+        self.app._notebook.select(1)
+        self.app.update()
+        self.app.open_trial_link_dialog(target.key)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        self.assertTrue(dialog._vars[trial.id].get())
+        labels = [label for key, label, _checked in dialog._rows if key == trial.id]
+        self.assertEqual(labels, [f"{trial.name} · via condition rule"])
+        dialog._apply()
+        self.app.update()
+        self.assertEqual(core.trial_events(self.app._trial_links, trial.id), [])
+        self.assertEqual(
+            core.trial_rules(self.app._trial_links, trial.id),
+            [{"map": "", "condition": target.condition_name}],
+        )
+
+        self.app.open_trial_link_dialog(target.key)
+        self.app.update()
+        dialog = self._dialogs()[0]
+        self.assertTrue(dialog._vars[trial.id].get())
+        dialog._vars[trial.id].set(False)
+        dialog._apply()
+        self.app.update()
+        self.assertNotIn(trial.id, self.app._trial_links)
+        self.assertEqual(
+            core.occurrence_trial_ids(self.app._trial_links, target.key), []
+        )
+
+    def test_returning_trial_inherits_rules_across_weeks(self):
+        old_id = "weekly-trial:hairpin:1:111"
+        target = self._upcoming_current()
+        rule = {"map": "", "condition": target.condition_name}
+        self.app._save_trial_links(
+            {
+                old_id: {
+                    "trial_id": "hairpin",
+                    "name": "Damage ARC using Hairpin",
+                    "image_url": "",
+                    "events": [],
+                    "rules": [rule],
+                }
+            }
+        )
+        self.app.update()
+        self.app._notebook.select(3)
+        self.app.update()
+        self.assertIn(
+            "PLANNED FROM EARLIER WEEKS", " ".join(self._texts(self.app._trials_body))
+        )
+        self.app._on_fetch_done(self.payload, None, self.trials_payload, None)
+        self.app.update()
+        hairpin = self._hairpin_trial()
+        self.assertEqual(core.trial_rules(self.app._trial_links, hairpin.id), [rule])
+        self.assertEqual(self.app._trial_links[hairpin.id]["trial_id"], "hairpin")
+        self.assertNotIn(old_id, self.app._trial_links)
+        state = store.load_state()
+        self.assertEqual(state["trial_links"][hairpin.id]["rules"], [rule])
+        self.assertIn(
+            hairpin.id, core.occurrence_trial_ids(self.app._trial_links, target.key)
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 

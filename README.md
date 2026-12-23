@@ -7,7 +7,9 @@ and the weekly trials from the
 [MetaForge ARC Raiders API](https://metaforge.app/arc-raiders/weekly-trials).
 It lets you filter the schedule, see what is live right now, **star + annotate**
 single day/time slots, and **plan weekly trials** by attaching schedule events
-to each trial (and seeing the trials on each event card).
+to each trial (and seeing the trials on each event card) — or by assigning
+**map / condition rules** to a trial so matching slots show it automatically,
+even after events expire.
 
 ![Live now tab](docs/screenshots/live.png)
 
@@ -32,19 +34,23 @@ to each trial (and seeing the trials on each event card).
   JSON** backup + *Clear all*.
 - **Trials ⚑ tab** — this week’s 5 ARC Raiders weekly trials (plus upcoming
   weeks via a week selector) with thumbnail, type, multiplier, goals, optional
-  map hint, `Guide ↗` link and `Add event…`. Each trial lists its planned
-  events (map · condition · day/time with live/countdown status, region label
-  and a ✕ to unlink); to keep the cards compact only events that are running
-  right now are shown by default — highlighted with a green `LIVE` badge and
-  live-green bold text — and each card has `▸ Show upcoming (N)` and `▸ Show
-  past (N)` toggle buttons (`▾ Hide … (N)` when open) for the rest. Trials
-  with planned events also show a `PLANNED EVENTS (N)` header with a **Clear
-  all events** button that removes every event of that one trial (with a
-  confirmation).
+  map hint, `Guide ↗` link, `Add event…` and `Map/condition…`. Each trial
+  lists its planned events (map · condition · day/time with live/countdown
+  status, region label and a ✕ to unlink); to keep the cards compact only
+  events that are running right now are shown by default — highlighted with a
+  green `LIVE` badge and live-green bold text — and each card has `▸ Show
+  upcoming (N)` and `▸ Show past (N)` toggle buttons (`▾ Hide … (N)` when
+  open) for the rest. Trials with planned events also show a `PLANNED EVENTS
+  (N)` header with a **Clear all events** button that removes every event of
+  that one trial (with a confirmation). Condition rules are listed under
+  `CONDITION RULES (N)` with a ✕ per rule, a **Clear rules** button (with a
+  confirmation) and a hint showing how many upcoming/live slots they match
+  right now.
 - **Event ↔ trial planning (both ways)** — every Schedule / Live now card has
   a `⚑ Trial…` button to tick which weekly trials that slot is planned for,
   and shows attached trials as chips (`⚑ Damage ARC using Hairpin` +
-  thumbnail).
+  thumbnail). Trials with a matching map/condition rule appear on the card
+  automatically — no per-occurrence event needed.
 - **Summary tab** — this week’s 5 trials as artwork cards in one horizontal
   row of equal height, with your current points drawn where each card’s
   artwork prints “0” (score glyph detected per image, erased by inpainting the
@@ -327,9 +333,26 @@ a confirmation; upcoming events of other regions are kept. Each trial card
 that has planned events has its own **Clear all events** button (in the
 `PLANNED EVENTS (N)` header of the events list) which removes every link of
 that trial after a confirmation — running, upcoming and past/out-of-window
-alike — leaving other trials' plans untouched. Links are stored in
-`state.json` as
-`"trial_links": { "<trial id>": { "name": …, "image_url": …, "events": [ "<Map>::<Condition>::<start UTC>", … ] } }`
+alike — leaving other trials' plans untouched.
+
+**Condition rules**: instead of adding individual events (and having to re-add
+them once they expire), click **Map/condition…** on a trial to assign a map, a
+condition or both. A rule with only a map matches every occurrence on that
+map, a condition-only rule matches that condition on every map, and a rule
+with both requires both. Matching slots are treated as planned for the trial —
+the `⚑ <trial>` chip and `⚑ Trials…` button appear on their Schedule/Live
+cards automatically as the rolling API window refreshes — while the trial card
+lists each rule under `CONDITION RULES (N)` (with a ✕ per rule, **Clear rules**
+and a hint counting the upcoming/live slots the rules currently match). Rules
+keep working independently of events: clearing ended events or all events of a
+trial never removes its rules, and rule-only trials stay listed (and appear
+under “PLANNED FROM EARLIER WEEKS” for older weeks). In the `⚑ Trial…` dialog
+on a card, trials matched by a rule are ticked and labelled `… · via condition
+rule`; unticking one removes the matching rule for that slot. Because rules are
+stored with the trial's stable `trial_id`, they carry over automatically when
+the same trial returns in a later week (the old entry's events stay in the
+archive). Links are stored in `state.json` as
+`"trial_links": { "<trial id>": { "trial_id": "<stable id>", "name": …, "image_url": …, "events": [ "<Map>::<Condition>::<start UTC>", … ], "rules": [ { "map": "<Map or empty>", "condition": "<Condition or empty>" }, … ] } }`
 (the name/image snapshot keeps older-week plans readable after the trial leaves
 the feed; those appear under “PLANNED FROM EARLIER WEEKS”).
 
@@ -365,8 +388,9 @@ while the slot is still in it. Older pair-level keys from the first version
 (`"<Map>::<Condition>"`) are dropped on load.
 
 Weekly-trial data lives in the same file: `"trial_links"` maps a trial id to
-its name/image snapshot and the planned occurrence keys, and `"trial_points"`
-maps a trial id to your current points (one entry per trial/week).
+its name/image/stable-`trial_id` snapshot, the planned occurrence keys and the
+map/condition `rules`, and `"trial_points"` maps a trial id to your current
+points (one entry per trial/week).
 
 ## Project layout
 
@@ -375,7 +399,7 @@ main.py                     entry point (`python3 main.py`)
 arc_conditions/
   api.py                    fetch + caches for map conditions (60 s) and trials (1 h) + ApiError
   core.py                   pure logic: parsing, region guess, filters, slots, formatting,
-                            filter summaries, trials + trial/event link helpers
+                            filter summaries, trials + trial/event link and rule helpers
   store.py                  JSON persistence (favorites, notes, trial links, filters, region)
   desktop.py                menu-entry installer (Linux .desktop file + icon + cache refresh;
                             Windows calls are routed to windows.py)

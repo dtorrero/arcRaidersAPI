@@ -13,7 +13,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from . import api, core, resource_path, store, trial_images, updates, windows
 
@@ -341,6 +341,238 @@ class PointsDialog(tk.Toplevel):
 
     def _cancel(self) -> None:
         self._close()
+
+    def _close(self) -> None:
+        if self._activate_job is not None:
+            try:
+                self.after_cancel(self._activate_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._activate_job = None
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
+class TrialRuleDialog(tk.Toplevel):
+    """Modal editor for one trial's map / condition rules.
+
+    A rule with only a map matches every occurrence on that map, one with only a
+    condition matches that condition on every map, and a rule with both requires
+    both. Matching schedule slots show the trial automatically.
+    """
+
+    ANY_MAP = "Any map"
+    ANY_CONDITION = "Any condition"
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        heading: str,
+        subheading: str = "",
+        maps: Sequence[str] = (),
+        conditions: Sequence[str] = (),
+        rules: Sequence[Mapping[str, Any]] = (),
+        initial_map: str = "",
+        initial_condition: str = "",
+        on_add: Callable[[dict[str, str]], None],
+        on_remove: Callable[[dict[str, str]], None],
+        on_clear: Callable[[], None],
+    ) -> None:
+        super().__init__(parent)
+        self._on_add = on_add
+        self._on_remove = on_remove
+        self._on_clear = on_clear
+        self._activate_job: str | None = None
+        self._maps = list(maps)
+        self._conditions = list(conditions)
+        self._rules: list[dict[str, str]] = [
+            rule
+            for rule in (core.normalize_trial_rule(item) for item in rules)
+            if rule is not None
+        ]
+        self.title("Condition rules")
+        self.configure(bg=COLORS["bg"])
+        self.transient(parent)
+        self.minsize(560, 320)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(3, weight=1)
+
+        top = ttk.Frame(self, padding=(14, 12, 14, 4))
+        top.grid(row=0, column=0, sticky="ew")
+        ttk.Label(
+            top, text=heading, style="Section.TLabel", wraplength=540, justify="left"
+        ).pack(anchor="w")
+        ttk.Label(
+            top,
+            text=subheading
+            or (
+                "Assign a map, a condition or both. Matching schedule slots show "
+                "this trial automatically."
+            ),
+            style="Muted.TLabel",
+            wraplength=540,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+
+        picker = ttk.Frame(self, padding=(14, 6, 14, 2))
+        picker.grid(row=1, column=0, sticky="ew")
+        ttk.Label(picker, text="Map", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        self._map_var = tk.StringVar(
+            value=initial_map if initial_map in self._maps else self.ANY_MAP
+        )
+        self._map_box = ttk.Combobox(
+            picker,
+            textvariable=self._map_var,
+            values=[self.ANY_MAP, *self._maps],
+            state="readonly",
+            width=22,
+        )
+        self._map_box.pack(side="left")
+        self._map_box.bind("<<ComboboxSelected>>", self._on_pick)
+        ttk.Label(picker, text="Condition", style="Muted.TLabel").pack(
+            side="left", padx=(12, 6)
+        )
+        self._condition_var = tk.StringVar(
+            value=initial_condition
+            if initial_condition in self._conditions
+            else self.ANY_CONDITION
+        )
+        self._condition_box = ttk.Combobox(
+            picker,
+            textvariable=self._condition_var,
+            values=[self.ANY_CONDITION, *self._conditions],
+            state="readonly",
+            width=24,
+        )
+        self._condition_box.pack(side="left")
+        self._condition_box.bind("<<ComboboxSelected>>", self._on_pick)
+        self._add_button = ttk.Button(
+            picker, text="Add rule", style="Accent.TButton", command=self._add
+        )
+        self._add_button.pack(side="left", padx=(12, 0))
+
+        self._hint_var = tk.StringVar()
+        ttk.Label(
+            self,
+            textvariable=self._hint_var,
+            style="Muted.TLabel",
+            wraplength=540,
+            justify="left",
+        ).grid(row=2, column=0, sticky="w", padx=14, pady=(4, 2))
+
+        list_wrapper = ttk.Frame(self, padding=(14, 2, 14, 2))
+        list_wrapper.grid(row=3, column=0, sticky="nsew")
+        list_wrapper.rowconfigure(0, weight=1)
+        list_wrapper.columnconfigure(0, weight=1)
+        self._scroll = ScrollFrame(list_wrapper, bg=COLORS["bg"])
+        self._scroll.grid(row=0, column=0, sticky="nsew")
+        self._rules_frame = ttk.Frame(self._scroll.body, style="Bg.TFrame")
+        self._rules_frame.pack(fill="x")
+        self._render_rules()
+
+        bottom = ttk.Frame(self, padding=(14, 6, 14, 12))
+        bottom.grid(row=4, column=0, sticky="ew")
+        ttk.Button(bottom, text="Close", command=self._close).pack(side="right")
+        ttk.Button(bottom, text="Clear rules", command=self._clear).pack(side="left")
+
+        self.bind("<Escape>", lambda _event: self._close())
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self._sync_add_button()
+        self._activate_job = self.after(10, self._activate)
+
+    def _activate(self) -> None:
+        self._activate_job = None
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    def _on_pick(self, _event: Any = None) -> None:
+        self._sync_add_button()
+
+    def selected_rule(self) -> dict[str, str] | None:
+        """The rule currently chosen in the two comboboxes (or ``None``)."""
+        return core.normalize_trial_rule(
+            {
+                "map": "" if self._map_var.get() == self.ANY_MAP else self._map_var.get(),
+                "condition": (
+                    ""
+                    if self._condition_var.get() == self.ANY_CONDITION
+                    else self._condition_var.get()
+                ),
+            }
+        )
+
+    def _sync_add_button(self) -> None:
+        rule = self.selected_rule()
+        if rule is None:
+            self._add_button.state(["disabled"])
+            self._hint_var.set("Pick a map and/or a condition to add a rule.")
+            return
+        if rule in self._rules:
+            self._add_button.state(["disabled"])
+            self._hint_var.set("This rule is already assigned.")
+            return
+        self._add_button.state(["!disabled"])
+        self._hint_var.set("Leaving one on “Any …” matches every map / condition.")
+
+    def _add(self) -> None:
+        rule = self.selected_rule()
+        if rule is None or rule in self._rules:
+            return
+        self._on_add(rule)
+        self._rules.append(rule)
+        self._rules.sort(
+            key=lambda item: (item["map"].casefold(), item["condition"].casefold())
+        )
+        self._render_rules()
+        self._sync_add_button()
+
+    def _remove(self, rule: Mapping[str, Any]) -> None:
+        normalized = core.normalize_trial_rule(rule)
+        if normalized is None or normalized not in self._rules:
+            return
+        self._on_remove(normalized)
+        self._rules = [item for item in self._rules if item != normalized]
+        self._render_rules()
+        self._sync_add_button()
+
+    def _clear(self) -> None:
+        if not self._rules:
+            return
+        self._on_clear()
+        self._rules = []
+        self._render_rules()
+        self._sync_add_button()
+
+    def _render_rules(self) -> None:
+        for child in self._rules_frame.winfo_children():
+            child.destroy()
+        if not self._rules:
+            ttk.Label(
+                self._rules_frame,
+                text="No condition rules yet — pick a map and/or condition above.",
+                style="Muted.TLabel",
+            ).pack(anchor="w", pady=6)
+            return
+        for rule in self._rules:
+            row = ttk.Frame(self._rules_frame, style="Card.TFrame", padding=(8, 4))
+            row.pack(fill="x", pady=2)
+            ttk.Label(
+                row, text=core.format_trial_rule(rule), style="Card.TLabel"
+            ).pack(side="left")
+            ttk.Button(
+                row,
+                text="✕",
+                width=3,
+                style="Card.TButton",
+                command=lambda item=rule: self._remove(item),
+                takefocus=False,
+            ).pack(side="right")
 
     def _close(self) -> None:
         if self._activate_job is not None:
@@ -1276,6 +1508,7 @@ class App(tk.Tk):
             try:
                 self._trials_feed = core.normalize_trials(trials_payload)
                 self._trials_error = None
+                self._inherit_trial_rules()
             except ValueError as exc:
                 self._trials_error = f"Unexpected trial data: {exc}"
             changed = True
@@ -1287,6 +1520,18 @@ class App(tk.Tk):
             self._render_active()
         self._update_status()
         self._update_footer()
+
+    def _inherit_trial_rules(self) -> int:
+        """Carry rules of earlier weeks over to returning trials and persist them."""
+        if self._trials_feed is None or not self._trial_links:
+            return 0
+        links, carried = core.inherit_trial_rules(self._trial_links, self._trials_feed)
+        if carried == 0:
+            return 0
+        self._trial_links = links
+        self._state["trial_links"] = links
+        self._save_state()
+        return carried
 
     def _rebuild_occurrences(self) -> None:
         self._region_occurrences = {}
@@ -1791,6 +2036,7 @@ class App(tk.Tk):
         self._state["trial_links"] = self._trial_links
         self._state["trial_points"] = self._trial_points
         self._state["filters"] = dict(imported["filters"])
+        self._inherit_trial_rules()
         if imported["region"]:
             self._region = imported["region"]
             self._state["region"] = self._region
@@ -2081,16 +2327,68 @@ class App(tk.Tk):
         self._save_trial_links(links)
         return len(events)
 
-    def _apply_occurrence_trials(
-        self, occurrence_key: str, selected: dict[str, tuple[str, str]]
-    ) -> None:
-        payload = {
-            trial_id: {"name": name, "image_url": image}
-            for trial_id, (name, image) in selected.items()
-        }
-        self._save_trial_links(
-            core.set_occurrence_trials(self._trial_links, occurrence_key, payload)
+    def add_trial_rule(self, trial: core.Trial, rule: Mapping[str, Any]) -> None:
+        """Assign one map / condition rule to ``trial`` and save."""
+        self._save_trial_links(core.add_trial_rule(self._trial_links, trial, rule))
+
+    def remove_trial_rule(self, trial_id: str, rule: Mapping[str, Any]) -> None:
+        """Remove one condition rule from ``trial_id`` and save."""
+        self._save_trial_links(core.remove_trial_rule(self._trial_links, trial_id, rule))
+
+    def clear_trial_rules(self, trial_id: str, *, confirm: bool = True) -> int:
+        """Remove every condition rule of one trial (events are kept)."""
+        rules = core.trial_rules(self._trial_links, trial_id)
+        if not rules:
+            return 0
+        if confirm:
+            snapshot = self._trial_links.get(trial_id) or {}
+            name = str(snapshot.get("name") or trial_id)
+            plural = "" if len(rules) == 1 else "s"
+            confirmed = messagebox.askyesno(
+                "Clear condition rules",
+                f"Remove all {len(rules)} condition rule{plural} from “{name}”?",
+                parent=self,
+            )
+            if not confirmed:
+                return 0
+        links = self._trial_links
+        for rule in rules:
+            links = core.remove_trial_rule(links, trial_id, rule)
+        self._save_trial_links(links)
+        return len(rules)
+
+    def open_trial_rule_dialog(self, trial: core.Trial) -> None:
+        occurrences = self._all_occurrences()
+        maps = core.available_maps(occurrences)
+        conditions = core.available_conditions(occurrences)
+        initial_map = trial.map_names[0] if trial.map_names else ""
+        TrialRuleDialog(
+            self,
+            heading=f"Condition rules — {trial.name}",
+            subheading=(
+                "Assign a map, a condition or both. Every matching slot on the "
+                "schedule shows this trial automatically and keeps working after "
+                "events expire."
+            ),
+            maps=maps,
+            conditions=conditions,
+            rules=core.trial_rules(self._trial_links, trial.id),
+            initial_map=initial_map,
+            on_add=lambda rule: self.add_trial_rule(trial, rule),
+            on_remove=lambda rule: self.remove_trial_rule(trial.id, rule),
+            on_clear=lambda: self.clear_trial_rules(trial.id, confirm=False),
         )
+
+    def _apply_occurrence_trials(
+        self,
+        occurrence_key: str,
+        selected: Mapping[str, Mapping[str, str]],
+        *,
+        links: Mapping[str, dict[str, Any]] | None = None,
+    ) -> None:
+        payload = {trial_id: dict(meta) for trial_id, meta in selected.items()}
+        base = self._trial_links if links is None else links
+        self._save_trial_links(core.set_occurrence_trials(base, occurrence_key, payload))
 
     def open_trial_event_picker(self, trial: core.Trial) -> None:
         now = self._now()
@@ -2128,7 +2426,8 @@ class App(tk.Tk):
             heading=f"Add events — {trial.name}",
             subheading=(
                 "Tick the regions to show, then the map · condition · day/time "
-                "slots planned for this trial."
+                "slots planned for this trial. Slots matched by a condition rule "
+                "already show on the schedule and need no event here."
             ),
             rows=rows,
             groups=groups,
@@ -2143,7 +2442,11 @@ class App(tk.Tk):
     def open_trial_link_dialog(self, occurrence_key: str) -> None:
         now = self._now()
         linked_ids = core.occurrence_trial_ids(self._trial_links, occurrence_key)
-        meta: dict[str, tuple[str, str]] = {}
+        explicit_ids = set(
+            core.occurrence_explicit_trial_ids(self._trial_links, occurrence_key)
+        )
+        rule_ids = set(core.occurrence_rule_trial_ids(self._trial_links, occurrence_key))
+        meta: dict[str, dict[str, str]] = {}
         rows: list[tuple[str | None, str, bool | None]] = []
         feed = self._trials_feed
         if feed is not None:
@@ -2152,21 +2455,45 @@ class App(tk.Tk):
                 for trial in week.trials:
                     if trial.id in meta:
                         continue
-                    meta[trial.id] = (trial.name, trial.image_url)
-                    rows.append((trial.id, trial.name, trial.id in linked_ids))
+                    meta[trial.id] = {
+                        "trial_id": trial.trial_id,
+                        "name": trial.name,
+                        "image_url": trial.image_url,
+                    }
+                    label = trial.name
+                    if trial.id in rule_ids and trial.id not in explicit_ids:
+                        label = f"{trial.name} · via condition rule"
+                    rows.append((trial.id, label, trial.id in linked_ids))
         extras = [trial_id for trial_id in linked_ids if trial_id not in meta]
         if extras:
             rows.append((None, "ALSO LINKED — NOT IN THE CURRENT TRIAL FEED", None))
             for trial_id in extras:
                 name, image = self._trial_info(trial_id)
-                meta[trial_id] = (name, image)
-                rows.append((trial_id, name, True))
+                snapshot = self._trial_links.get(trial_id) or {}
+                meta[trial_id] = {
+                    "trial_id": str(snapshot.get("trial_id") or ""),
+                    "name": name,
+                    "image_url": image,
+                }
+                label = name
+                if trial_id in rule_ids and trial_id not in explicit_ids:
+                    label = f"{name} · via condition rule"
+                rows.append((trial_id, label, True))
 
         def on_apply(selected: set[str]) -> None:
-            self._apply_occurrence_trials(
-                occurrence_key,
-                {trial_id: meta.get(trial_id, (trial_id, "")) for trial_id in selected},
-            )
+            links = self._trial_links
+            # Unticking a trial that is only matched by a rule removes the
+            # matching rule; explicit links are handled by set_occurrence_trials.
+            for trial_id in rule_ids - selected:
+                links = core.unlink_trial_rule_matches(links, trial_id, occurrence_key)
+            payload = {
+                trial_id: meta.get(
+                    trial_id, {"trial_id": "", "name": trial_id, "image_url": ""}
+                )
+                for trial_id in selected
+                if not (trial_id in rule_ids and trial_id not in explicit_ids)
+            }
+            self._apply_occurrence_trials(occurrence_key, payload, links=links)
 
         sub_region, sub_occurrence = self._lookup_occurrence(occurrence_key)
         CheckPickerDialog(
@@ -2280,7 +2607,7 @@ class App(tk.Tk):
                 snapshot = self._trial_links.get(trial_id) or {}
                 synthetic = core.Trial(
                     id=trial_id,
-                    trial_id=trial_id,
+                    trial_id=str(snapshot.get("trial_id") or trial_id),
                     name=str(snapshot.get("name") or trial_id),
                     image_url=str(snapshot.get("image_url") or ""),
                     state="catalog",
@@ -2348,6 +2675,13 @@ class App(tk.Tk):
         ).pack(side="left")
         ttk.Button(
             actions,
+            text="Map/condition…",
+            style="Card.TButton",
+            command=lambda item=trial: self.open_trial_rule_dialog(item),
+            takefocus=False,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            actions,
             text=f"Points: {progress.points:,}" if progress.points else "Set points…",
             style="Card.TButton",
             command=lambda item=trial: self.open_points_dialog(item),
@@ -2367,32 +2701,86 @@ class App(tk.Tk):
             row=events_row, column=0, columnspan=3, sticky="ew", pady=(8, 0)
         )
         events = core.trial_events(self._trial_links, trial.id)
+        rules = core.trial_rules(self._trial_links, trial.id)
         if not events:
             ttk.Label(
                 events_frame,
-                text="No events planned yet — click “Add event…” to attach a map · condition · day/time slot.",
+                text=(
+                    "No events planned yet — click “Add event…” to attach a "
+                    "map · condition · day/time slot, or “Map/condition…” to "
+                    "match slots automatically."
+                ),
                 style="CardMuted.TLabel",
             ).pack(anchor="w")
-            return
-        live, upcoming, past = self._group_trial_events(events, now)
-        events_header = ttk.Frame(events_frame, style="Card.TFrame")
-        events_header.pack(fill="x", pady=(0, 2))
-        ttk.Label(
-            events_header,
-            text=f"PLANNED EVENTS ({len(events)})",
-            style="CardMuted.TLabel",
-        ).pack(side="left")
-        ttk.Button(
-            events_header,
-            text="Clear all events",
-            style="Card.TButton",
-            command=lambda item=trial: self.clear_trial_events(item.id),
-            takefocus=False,
-        ).pack(side="right")
-        for occurrence_key in live:
-            self._build_trial_event_row(events_frame, trial.id, occurrence_key, now)
-        self._build_trial_event_group(events_frame, trial.id, "upcoming", upcoming, now)
-        self._build_trial_event_group(events_frame, trial.id, "past", past, now)
+        else:
+            live, upcoming, past = self._group_trial_events(events, now)
+            events_header = ttk.Frame(events_frame, style="Card.TFrame")
+            events_header.pack(fill="x", pady=(0, 2))
+            ttk.Label(
+                events_header,
+                text=f"PLANNED EVENTS ({len(events)})",
+                style="CardMuted.TLabel",
+            ).pack(side="left")
+            ttk.Button(
+                events_header,
+                text="Clear all events",
+                style="Card.TButton",
+                command=lambda item=trial: self.clear_trial_events(item.id),
+                takefocus=False,
+            ).pack(side="right")
+            for occurrence_key in live:
+                self._build_trial_event_row(events_frame, trial.id, occurrence_key, now)
+            self._build_trial_event_group(
+                events_frame, trial.id, "upcoming", upcoming, now
+            )
+            self._build_trial_event_group(events_frame, trial.id, "past", past, now)
+
+        if rules:
+            rules_frame = ttk.Frame(card, style="Card.TFrame")
+            rules_frame.grid(
+                row=events_row + 1, column=0, columnspan=3, sticky="ew", pady=(8, 0)
+            )
+            rules_header = ttk.Frame(rules_frame, style="Card.TFrame")
+            rules_header.pack(fill="x", pady=(0, 2))
+            ttk.Label(
+                rules_header,
+                text=f"CONDITION RULES ({len(rules)})",
+                style="CardMuted.TLabel",
+            ).pack(side="left")
+            ttk.Button(
+                rules_header,
+                text="Clear rules",
+                style="Card.TButton",
+                command=lambda item=trial: self.clear_trial_rules(item.id),
+                takefocus=False,
+            ).pack(side="right")
+            for rule in rules:
+                row = ttk.Frame(rules_frame, style="Card.TFrame")
+                row.pack(fill="x", pady=1)
+                ttk.Label(
+                    row, text=core.format_trial_rule(rule), style="Card.TLabel"
+                ).pack(side="left")
+                ttk.Button(
+                    row,
+                    text="✕",
+                    width=3,
+                    style="Card.TButton",
+                    command=lambda item=trial.id, value=rule: self.remove_trial_rule(
+                        item, value
+                    ),
+                    takefocus=False,
+                ).pack(side="right")
+            count = len(core.matching_occurrences(self._all_occurrences(), rules, now))
+            if count:
+                hint = (
+                    f"Matches {count} upcoming/live slot{'' if count == 1 else 's'} "
+                    "— shown on the schedule automatically."
+                )
+            else:
+                hint = "No upcoming slot matches these rules right now."
+            ttk.Label(rules_frame, text=hint, style="CardMuted.TLabel").pack(
+                anchor="w", pady=(2, 0)
+            )
 
     def _group_trial_events(
         self, events: Sequence[str], now: datetime
@@ -2760,11 +3148,15 @@ class App(tk.Tk):
             wraplength=image_width,
         ).pack(anchor="w", pady=(4, 0))
         events = core.trial_events(self._trial_links, trial.id)
-        events_text = (
-            f"{len(events)} event{'' if len(events) == 1 else 's'} planned"
-            if events
-            else "No events planned"
-        )
+        rules = core.trial_rules(self._trial_links, trial.id)
+        planned_parts: list[str] = []
+        if events:
+            planned_parts.append(
+                f"{len(events)} event{'' if len(events) == 1 else 's'} planned"
+            )
+        if rules:
+            planned_parts.append(f"{len(rules)} rule{'' if len(rules) == 1 else 's'}")
+        events_text = " · ".join(planned_parts) if planned_parts else "No events planned"
         ttk.Label(card, text=events_text, style="CardMuted.TLabel").pack(
             anchor="w", pady=(4, 0)
         )

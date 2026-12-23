@@ -42,7 +42,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(state["notes"], {})
         self.assertEqual(state["trial_links"], {})
         self.assertEqual(state["trial_points"], {})
-        self.assertEqual(store.STATE_VERSION, 4)
+        self.assertEqual(store.STATE_VERSION, 5)
         self.assertEqual(state["filters"], core.Filters().to_dict())
 
         key_a = "Buried City::Bird City::2026-12-16T04:00:00Z"
@@ -127,6 +127,55 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(store.sanitize_state({})["trial_links"], {})
         self.assertEqual(store.sanitize_state({"trial_links": "junk"})["trial_links"], {})
 
+    def test_sanitize_trial_rules(self):
+        key_a = "Buried City::Bird City::2026-12-16T04:00:00Z"
+        trial_id = "weekly-trial:hair:337:388774158"
+        cleaned = store.sanitize_state(
+            {
+                "trial_links": {
+                    trial_id: {
+                        "trial_id": "hair",
+                        "name": "Hairpin",
+                        "image_url": "https://static.example/h.webp",
+                        "events": [key_a],
+                        "rules": [
+                            {"map": "Spaceport", "condition": ""},
+                            {"map": " Spaceport "},
+                            {"map": "", "condition": "Snowblind"},
+                            {"condition": "Snowblind"},
+                            {"map": " ", "condition": ""},
+                            {"map": "Spaceport", "condition": "Snowblind"},
+                            "junk",
+                        ],
+                    },
+                    "rules-only": {
+                        "trial_id": "bastion",
+                        "name": "Bastion",
+                        "image_url": "https://static.example/b.webp",
+                        "rules": [{"condition": "Ceasefire"}],
+                    },
+                    "empty-rules": {"name": "Empty", "events": [], "rules": [{}]},
+                    "junk-rules": {"name": "Junk", "rules": "nope"},
+                }
+            }
+        )
+        self.assertEqual(list(cleaned["trial_links"]), [trial_id, "rules-only"])
+        entry = cleaned["trial_links"][trial_id]
+        self.assertEqual(entry["trial_id"], "hair")
+        self.assertEqual(entry["events"], [key_a])
+        self.assertEqual(
+            entry["rules"],
+            [
+                {"map": "", "condition": "Snowblind"},
+                {"map": "Spaceport", "condition": ""},
+                {"map": "Spaceport", "condition": "Snowblind"},
+            ],
+        )
+        rules_only = cleaned["trial_links"]["rules-only"]
+        self.assertEqual(rules_only["trial_id"], "bastion")
+        self.assertEqual(rules_only["events"], [])
+        self.assertEqual(rules_only["rules"], [{"map": "", "condition": "Ceasefire"}])
+
     def test_sanitize_trial_points(self):
         cleaned = store.sanitize_state(
             {
@@ -185,9 +234,11 @@ class StoreTests(unittest.TestCase):
         state["notes"] = {key: "bring a rifle"}
         state["trial_links"] = {
             "weekly-trial:hair:337:388774158": {
+                "trial_id": "hair",
                 "name": "Damage ARC using Hairpin",
                 "image_url": "https://static.example/hairpin.webp",
                 "events": [key],
+                "rules": [{"map": "Spaceport", "condition": ""}],
             }
         }
         state["trial_points"] = {"weekly-trial:hair:337:388774158": 1750}

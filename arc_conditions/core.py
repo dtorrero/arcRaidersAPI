@@ -955,6 +955,92 @@ def trial_progress(points: int, milestones: Iterable[int]) -> TrialProgress:
 # ----------------------------------------------- trial <-> event plan links
 
 
+def normalize_trial_rule(raw: Any) -> dict[str, str] | None:
+    """Return a canonical ``{"map": …, "condition": …}`` rule, or ``None``.
+
+    Empty strings mean "any"; a rule with neither a map nor a condition is
+    invalid.
+    """
+    if not isinstance(raw, Mapping):
+        return None
+    map_name = str(raw.get("map") or "").strip()
+    condition = str(raw.get("condition") or "").strip()
+    if not map_name and not condition:
+        return None
+    return {"map": map_name, "condition": condition}
+
+
+def _sort_trial_rules(rules: Iterable[Mapping[str, Any]]) -> list[dict[str, str]]:
+    normalized = [
+        rule for rule in (normalize_trial_rule(item) for item in rules) if rule is not None
+    ]
+    normalized.sort(key=lambda rule: (rule["map"].casefold(), rule["condition"].casefold()))
+    return normalized
+
+
+def rule_matches(rule: Mapping[str, Any], map_name: str, condition_name: str) -> bool:
+    """Whether a map/condition pair satisfies ``rule`` (empty parts match any)."""
+    normalized = normalize_trial_rule(rule)
+    if normalized is None:
+        return False
+    if normalized["map"] and normalized["map"] != map_name:
+        return False
+    if normalized["condition"] and normalized["condition"] != condition_name:
+        return False
+    return True
+
+
+def format_trial_rule(rule: Mapping[str, Any]) -> str:
+    """Human-readable rule text, e.g. ``Spaceport + Snowblind``."""
+    normalized = normalize_trial_rule(rule)
+    if normalized is None:
+        return ""
+    map_name = normalized["map"]
+    condition = normalized["condition"]
+    if map_name and condition:
+        return f"{map_name} + {condition}"
+    if map_name:
+        return f"{map_name} (map)"
+    return f"{condition} (condition)"
+
+
+def matching_occurrences(
+    occurrences: Iterable[Occurrence],
+    rules: Iterable[Mapping[str, Any]],
+    now: datetime | None = None,
+) -> list[Occurrence]:
+    """Occurrences matching any of ``rules`` (optionally only those not ended)."""
+    rule_list = [
+        rule for rule in (normalize_trial_rule(item) for item in rules) if rule is not None
+    ]
+    if not rule_list:
+        return []
+    matched = [
+        occ
+        for occ in occurrences
+        if (now is None or occ.end > now)
+        and any(rule_matches(rule, occ.map_name, occ.condition_name) for rule in rule_list)
+    ]
+    matched.sort(key=sort_key)
+    return matched
+
+
+def _trial_snapshot(trial: Trial) -> dict[str, Any]:
+    return {
+        "trial_id": trial.trial_id,
+        "name": trial.name,
+        "image_url": trial.image_url,
+        "events": [],
+        "rules": [],
+    }
+
+
+def _update_trial_snapshot(entry: dict[str, Any], trial: Trial) -> None:
+    entry["trial_id"] = trial.trial_id or entry.get("trial_id", "")
+    entry["name"] = trial.name
+    entry["image_url"] = trial.image_url
+
+
 def _clone_trial_links(links: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     cloned: dict[str, dict[str, Any]] = {}
     if not isinstance(links, Mapping):
@@ -963,10 +1049,18 @@ def _clone_trial_links(links: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         if not isinstance(trial_id, str) or not trial_id or not isinstance(entry, Mapping):
             continue
         events = entry.get("events")
+        raw_rules = entry.get("rules")
+        rules = _sort_trial_rules(raw_rules) if isinstance(raw_rules, (list, tuple)) else []
+        deduped: list[dict[str, str]] = []
+        for rule in rules:
+            if rule not in deduped:
+                deduped.append(rule)
         cloned[trial_id] = {
+            "trial_id": str(entry.get("trial_id") or ""),
             "name": str(entry.get("name") or ""),
             "image_url": str(entry.get("image_url") or ""),
             "events": [str(key) for key in events] if isinstance(events, (list, tuple)) else [],
+            "rules": deduped,
         }
     return cloned
 
@@ -976,11 +1070,8 @@ def link_trial_event(
 ) -> dict[str, dict[str, Any]]:
     """Return a copy of ``links`` with ``occurrence_key`` attached to ``trial``."""
     updated = _clone_trial_links(links)
-    entry = updated.setdefault(
-        trial.id, {"name": trial.name, "image_url": trial.image_url, "events": []}
-    )
-    entry["name"] = trial.name
-    entry["image_url"] = trial.image_url
+    entry = updated.setdefault(trial.id, _trial_snapshot(trial))
+    _update_trial_snapshot(entry, trial)
     if occurrence_key not in entry["events"]:
         entry["events"].append(occurrence_key)
         entry["events"] = sort_occurrence_keys(entry["events"])
@@ -996,7 +1087,7 @@ def unlink_trial_event(
     if entry is None:
         return updated
     entry["events"] = [key for key in entry["events"] if key != occurrence_key]
-    if not entry["events"]:
+    if not entry["events"] and not entry["rules"]:
         updated.pop(trial_id, None)
     return updated
 
@@ -1008,26 +1099,97 @@ def set_occurrence_trials(
 ) -> dict[str, dict[str, Any]]:
     """Replace which trials are attached to one occurrence.
 
-    ``selected`` maps trial id -> {"name": ..., "image_url": ...} for the trials
-    that should be linked to ``occurrence_key``; every other link of that
-    occurrence is removed.
+    ``selected`` maps trial id -> {"name": ..., "image_url": ...} (plus an
+    optional stable ``"trial_id"``) for the trials that should be linked to
+    ``occurrence_key``; every other link of that occurrence is removed. Trials
+    that still have condition rules keep their entry even without events.
     """
     updated = _clone_trial_links(links)
     for trial_id in list(updated):
         remaining = [key for key in updated[trial_id]["events"] if key != occurrence_key]
-        if remaining:
-            updated[trial_id]["events"] = remaining
-        else:
+        updated[trial_id]["events"] = remaining
+        if not remaining and not updated[trial_id]["rules"]:
             updated.pop(trial_id)
     for trial_id, meta in selected.items():
         if not isinstance(trial_id, str) or not trial_id:
             continue
-        entry = updated.setdefault(trial_id, {"name": "", "image_url": "", "events": []})
+        entry = updated.setdefault(
+            trial_id,
+            {"trial_id": "", "name": "", "image_url": "", "events": [], "rules": []},
+        )
+        entry["trial_id"] = str(meta.get("trial_id") or entry["trial_id"] or "")
         entry["name"] = str(meta.get("name") or entry["name"] or trial_id)
         entry["image_url"] = str(meta.get("image_url") or entry["image_url"] or "")
         if occurrence_key not in entry["events"]:
             entry["events"].append(occurrence_key)
             entry["events"] = sort_occurrence_keys(entry["events"])
+    return updated
+
+
+def trial_rules(links: Mapping[str, Any], trial_id: str) -> list[dict[str, str]]:
+    """Condition rules assigned to ``trial_id``, sorted by map then condition."""
+    entry = (links or {}).get(trial_id)
+    if not isinstance(entry, Mapping):
+        return []
+    raw = entry.get("rules")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    rules: list[dict[str, str]] = []
+    for item in _sort_trial_rules(raw):
+        if item not in rules:
+            rules.append(item)
+    return rules
+
+
+def add_trial_rule(
+    links: Mapping[str, Any], trial: Trial, rule: Mapping[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Return a copy of ``links`` with ``rule`` assigned to ``trial``."""
+    normalized = normalize_trial_rule(rule)
+    if normalized is None:
+        return _clone_trial_links(links)
+    updated = _clone_trial_links(links)
+    entry = updated.setdefault(trial.id, _trial_snapshot(trial))
+    _update_trial_snapshot(entry, trial)
+    if normalized not in entry["rules"]:
+        entry["rules"] = _sort_trial_rules([*entry["rules"], normalized])
+    return updated
+
+
+def remove_trial_rule(
+    links: Mapping[str, Any], trial_id: str, rule: Mapping[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Return a copy of ``links`` without ``rule`` on ``trial_id``."""
+    normalized = normalize_trial_rule(rule)
+    updated = _clone_trial_links(links)
+    entry = updated.get(trial_id)
+    if entry is None or normalized is None:
+        return updated
+    entry["rules"] = [item for item in entry["rules"] if item != normalized]
+    if not entry["events"] and not entry["rules"]:
+        updated.pop(trial_id, None)
+    return updated
+
+
+def unlink_trial_rule_matches(
+    links: Mapping[str, Any], trial_id: str, occurrence_key: str
+) -> dict[str, dict[str, Any]]:
+    """Drop the rules of ``trial_id`` that match ``occurrence_key``'s map/condition."""
+    updated = _clone_trial_links(links)
+    entry = updated.get(trial_id)
+    if entry is None:
+        return updated
+    try:
+        map_name, condition, _start = split_occurrence_key(occurrence_key)
+    except ValueError:
+        return updated
+    entry["rules"] = [
+        rule
+        for rule in entry["rules"]
+        if not rule_matches(rule, map_name, condition)
+    ]
+    if not entry["events"] and not entry["rules"]:
+        updated.pop(trial_id, None)
     return updated
 
 
@@ -1040,8 +1202,8 @@ def prune_ended_trial_events(
 
     An attached occurrence counts as ended when it is no longer in ``occurrences``
     (left the rolling API window) or its ``end`` is not after ``now``. Trials left
-    without any event are dropped from the links. Returns the new links and the
-    number of removed events.
+    without any event are dropped from the links unless they still have condition
+    rules. Returns the new links and the number of removed events.
     """
     by_key = {occurrence.key: occurrence for occurrence in occurrences}
     updated = _clone_trial_links(links)
@@ -1054,9 +1216,8 @@ def prune_ended_trial_events(
                 removed += 1
             else:
                 kept.append(key)
-        if kept:
-            updated[trial_id]["events"] = kept
-        else:
+        updated[trial_id]["events"] = kept
+        if not kept and not updated[trial_id]["rules"]:
             updated.pop(trial_id)
     return updated, removed
 
@@ -1072,8 +1233,10 @@ def trial_events(links: Mapping[str, Any], trial_id: str) -> list[str]:
     return sort_occurrence_keys([key for key in events if isinstance(key, str)])
 
 
-def occurrence_trial_ids(links: Mapping[str, Any], occurrence_key: str) -> list[str]:
-    """Trial ids attached to ``occurrence_key`` (in link order)."""
+def occurrence_explicit_trial_ids(
+    links: Mapping[str, Any], occurrence_key: str
+) -> list[str]:
+    """Trial ids with ``occurrence_key`` explicitly linked as an event."""
     found: list[str] = []
     if not isinstance(links, Mapping):
         return found
@@ -1081,6 +1244,95 @@ def occurrence_trial_ids(links: Mapping[str, Any], occurrence_key: str) -> list[
         if isinstance(entry, Mapping) and occurrence_key in (entry.get("events") or []):
             found.append(str(trial_id))
     return found
+
+
+def occurrence_trial_ids(links: Mapping[str, Any], occurrence_key: str) -> list[str]:
+    """Trial ids attached to ``occurrence_key`` (explicit links, then rule matches)."""
+    found = occurrence_explicit_trial_ids(links, occurrence_key)
+    for trial_id in occurrence_rule_trial_ids(links, occurrence_key):
+        if trial_id not in found:
+            found.append(trial_id)
+    return found
+
+
+def occurrence_rule_trial_ids(
+    links: Mapping[str, Any], occurrence_key: str
+) -> list[str]:
+    """Trial ids whose condition rules match ``occurrence_key``'s map/condition."""
+    found: list[str] = []
+    if not isinstance(links, Mapping):
+        return found
+    try:
+        map_name, condition, _start = split_occurrence_key(occurrence_key)
+    except ValueError:
+        return found
+    for trial_id, entry in links.items():
+        if not isinstance(entry, Mapping):
+            continue
+        raw_rules = entry.get("rules")
+        if not isinstance(raw_rules, (list, tuple)):
+            continue
+        for item in raw_rules:
+            rule = normalize_trial_rule(item)
+            if rule is not None and rule_matches(rule, map_name, condition):
+                found.append(str(trial_id))
+                break
+    return found
+
+
+def inherit_trial_rules(
+    links: Mapping[str, Any], feed: TrialFeed
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """Carry condition rules over to returning trials.
+
+    When a trial in an active or upcoming week has no rules of its own but an
+    entry of an earlier week (same stable ``trial_id``) has rules, those rules
+    move onto the current trial; the earlier entry keeps its events. Returns the
+    updated links and the number of carried rules.
+    """
+    updated = _clone_trial_links(links)
+    current: dict[str, Trial] = {}
+    current_ids: set[str] = set()
+    for trial in (*feed.active, *feed.upcoming):
+        current.setdefault(trial.id, trial)
+        current_ids.add(trial.id)
+    for week in feed.weeks:
+        if week.state not in ("active", "upcoming"):
+            continue
+        for trial in week.trials:
+            current.setdefault(trial.id, trial)
+            current_ids.add(trial.id)
+    carried = 0
+    for trial in current.values():
+        if not trial.trial_id or trial_rules(updated, trial.id):
+            continue
+        donors = [
+            donor_id
+            for donor_id, entry in updated.items()
+            if donor_id != trial.id
+            and donor_id not in current_ids
+            and isinstance(entry, Mapping)
+            and str(entry.get("trial_id") or "") == trial.trial_id
+            and entry.get("rules")
+        ]
+        if not donors:
+            continue
+        inherited: list[dict[str, str]] = []
+        for donor_id in donors:
+            donor = updated[donor_id]
+            for rule in trial_rules(updated, donor_id):
+                if rule not in inherited:
+                    inherited.append(rule)
+            donor["rules"] = []
+            if not donor["events"]:
+                updated.pop(donor_id, None)
+        if not inherited:
+            continue
+        entry = updated.setdefault(trial.id, _trial_snapshot(trial))
+        _update_trial_snapshot(entry, trial)
+        entry["rules"] = _sort_trial_rules(inherited)
+        carried += len(inherited)
+    return updated, carried
 
 
 def sort_occurrence_keys(keys: Iterable[str]) -> list[str]:

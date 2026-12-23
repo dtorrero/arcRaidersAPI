@@ -9,11 +9,11 @@ import tempfile
 from pathlib import Path
 from typing import Any, Mapping
 
-from .core import REGIONS, Filters, is_occurrence_key
+from .core import REGIONS, Filters, is_occurrence_key, normalize_trial_rule
 
 APP_DIR_NAME = "arcraiders-map-conditions"
 STATE_FILENAME = "state.json"
-STATE_VERSION = 4
+STATE_VERSION = 5
 
 
 class StateError(RuntimeError):
@@ -91,12 +91,22 @@ def _sanitize_trial_links(raw: Any) -> dict[str, dict[str, Any]]:
             for item in raw_events:
                 if isinstance(item, str) and is_occurrence_key(item) and item not in events:
                     events.append(item)
-        if not events:
+        rules: list[dict[str, str]] = []
+        raw_rules = entry.get("rules")
+        if isinstance(raw_rules, (list, tuple)):
+            for item in raw_rules:
+                normalized = normalize_trial_rule(item)
+                if normalized is not None and normalized not in rules:
+                    rules.append(normalized)
+        rules.sort(key=lambda rule: (rule["map"].casefold(), rule["condition"].casefold()))
+        if not events and not rules:
             continue
         cleaned[trial_id] = {
+            "trial_id": str(entry.get("trial_id") or ""),
             "name": str(entry.get("name") or ""),
             "image_url": str(entry.get("image_url") or ""),
             "events": sorted(events),
+            "rules": rules,
         }
     return cleaned
 

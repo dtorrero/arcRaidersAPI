@@ -961,6 +961,213 @@ class TrialLinkTests(unittest.TestCase):
         self.assertEqual(core.trial_events({"t": {"events": "bad"}}, "t"), [])
         self.assertEqual(core.occurrence_trial_ids({}, self.early.key), [])
 
+    def test_trial_rule_normalization_matching_and_formatting(self):
+        self.assertEqual(
+            core.normalize_trial_rule({"map": " Spaceport ", "condition": ""}),
+            {"map": "Spaceport", "condition": ""},
+        )
+        self.assertEqual(
+            core.normalize_trial_rule({"condition": "Snowblind"}),
+            {"map": "", "condition": "Snowblind"},
+        )
+        self.assertIsNone(core.normalize_trial_rule({}))
+        self.assertIsNone(core.normalize_trial_rule({"map": "  ", "condition": ""}))
+        self.assertIsNone(core.normalize_trial_rule("Spaceport"))
+        self.assertTrue(core.rule_matches({"map": "Spaceport"}, "Spaceport", "Snowblind"))
+        self.assertFalse(
+            core.rule_matches({"map": "Spaceport"}, "Buried City", "Snowblind")
+        )
+        self.assertTrue(
+            core.rule_matches({"condition": "Snowblind"}, "Anywhere", "Snowblind")
+        )
+        both = {"map": "Spaceport", "condition": "Snowblind"}
+        self.assertTrue(core.rule_matches(both, "Spaceport", "Snowblind"))
+        self.assertFalse(core.rule_matches(both, "Spaceport", "Ceasefire"))
+        self.assertFalse(core.rule_matches(both, "Buried City", "Snowblind"))
+        self.assertFalse(core.rule_matches({}, "Spaceport", "Snowblind"))
+        self.assertEqual(core.format_trial_rule({"map": "Spaceport"}), "Spaceport (map)")
+        self.assertEqual(
+            core.format_trial_rule({"condition": "Snowblind"}), "Snowblind (condition)"
+        )
+        self.assertEqual(core.format_trial_rule(both), "Spaceport + Snowblind")
+        self.assertEqual(core.format_trial_rule({}), "")
+
+    def test_rules_auto_attach_matching_occurrences(self):
+        links = core.add_trial_rule({}, self.hairpin, {"condition": "Snowblind"})
+        self.assertEqual(
+            core.trial_rules(links, self.hairpin.id),
+            [{"map": "", "condition": "Snowblind"}],
+        )
+        self.assertEqual(links[self.hairpin.id]["trial_id"], self.hairpin.trial_id)
+        self.assertEqual(links[self.hairpin.id]["events"], [])
+        self.assertEqual(core.occurrence_trial_ids(links, self.early.key), [self.hairpin.id])
+        unrelated = occ("Riven Tides", "Night Raid", "major", NOW)
+        self.assertEqual(core.occurrence_trial_ids(links, unrelated.key), [])
+        self.assertEqual(core.occurrence_rule_trial_ids(links, self.early.key), [self.hairpin.id])
+        self.assertEqual(core.occurrence_explicit_trial_ids(links, self.early.key), [])
+        links = core.add_trial_rule(links, self.bastion, {"map": "Buried City"})
+        self.assertEqual(core.occurrence_trial_ids(links, self.later.key), [self.bastion.id])
+        # explicit links come first and a trial is only listed once
+        links = core.link_trial_event(links, self.hairpin, self.later.key)
+        links = core.add_trial_rule(links, self.bastion, {"condition": "Bird City"})
+        self.assertEqual(
+            core.occurrence_trial_ids(links, self.later.key),
+            [self.hairpin.id, self.bastion.id],
+        )
+        self.assertEqual(
+            core.occurrence_explicit_trial_ids(links, self.later.key), [self.hairpin.id]
+        )
+        self.assertEqual(core.occurrence_trial_ids(links, "garbage"), [])
+
+    def test_add_remove_and_unlink_rule_helpers(self):
+        links = core.add_trial_rule(
+            {}, self.hairpin, {"map": "Spaceport", "condition": "Night Raid"}
+        )
+        links = core.add_trial_rule(links, self.hairpin, {"condition": "Snowblind"})
+        links = core.add_trial_rule(links, self.hairpin, {"map": "Spaceport"})
+        links = core.add_trial_rule(links, self.hairpin, {"map": "Spaceport"})
+        self.assertEqual(
+            core.trial_rules(links, self.hairpin.id),
+            [
+                {"map": "", "condition": "Snowblind"},
+                {"map": "Spaceport", "condition": ""},
+                {"map": "Spaceport", "condition": "Night Raid"},
+            ],
+        )
+        unchanged = core.add_trial_rule(links, self.hairpin, {"map": " "})
+        self.assertEqual(
+            core.trial_rules(unchanged, self.hairpin.id),
+            core.trial_rules(links, self.hairpin.id),
+        )
+        links = core.remove_trial_rule(links, self.hairpin.id, {"map": "Spaceport"})
+        self.assertEqual(
+            core.trial_rules(links, self.hairpin.id),
+            [
+                {"map": "", "condition": "Snowblind"},
+                {"map": "Spaceport", "condition": "Night Raid"},
+            ],
+        )
+        links = core.remove_trial_rule(links, "missing", {"map": "Spaceport"})
+        self.assertEqual(len(core.trial_rules(links, self.hairpin.id)), 2)
+        # removing the rule that matches a slot unlinks just that slot
+        links = core.unlink_trial_rule_matches(links, self.hairpin.id, self.early.key)
+        self.assertEqual(
+            core.trial_rules(links, self.hairpin.id),
+            [{"map": "Spaceport", "condition": "Night Raid"}],
+        )
+        links = core.unlink_trial_rule_matches(links, self.hairpin.id, "garbage")
+        self.assertIn(self.hairpin.id, links)
+        links = core.remove_trial_rule(
+            links, self.hairpin.id, {"map": "Spaceport", "condition": "Night Raid"}
+        )
+        self.assertEqual(links, {})
+
+
+    def test_rule_only_trials_survive_event_cleanup(self):
+        links = core.add_trial_rule({}, self.hairpin, {"condition": "Snowblind"})
+        links = core.link_trial_event(links, self.hairpin, self.later.key)
+        unlinked = core.unlink_trial_event(links, self.hairpin.id, self.later.key)
+        self.assertEqual(core.trial_events(unlinked, self.hairpin.id), [])
+        self.assertEqual(
+            core.trial_rules(unlinked, self.hairpin.id),
+            [{"map": "", "condition": "Snowblind"}],
+        )
+        # replacing an occurrence's trials keeps rule-only entries
+        links2 = core.link_trial_event({}, self.hairpin, self.early.key)
+        links2 = core.add_trial_rule(links2, self.bastion, {"condition": "Snowblind"})
+        links2 = core.set_occurrence_trials(
+            links2,
+            self.early.key,
+            {
+                self.hairpin.id: {
+                    "name": "Renamed",
+                    "image_url": "",
+                    "trial_id": "hair",
+                }
+            },
+        )
+        self.assertEqual(links2[self.hairpin.id]["trial_id"], "hair")
+        self.assertEqual(
+            core.trial_rules(links2, self.bastion.id),
+            [{"map": "", "condition": "Snowblind"}],
+        )
+        # pruning events keeps rule-only entries and counts removed events only
+        pruned, removed = core.prune_ended_trial_events(
+            links, [self.later], self.later.end
+        )
+        self.assertEqual(removed, 1)
+        self.assertEqual(core.trial_events(pruned, self.hairpin.id), [])
+        self.assertEqual(
+            core.trial_rules(pruned, self.hairpin.id),
+            [{"map": "", "condition": "Snowblind"}],
+        )
+
+    def test_matching_occurrences_helper(self):
+        occurrences = [self.early, self.later]
+        rules = [{"map": "Pendola Pass"}, {"condition": "Bird City"}]
+        self.assertEqual(
+            core.matching_occurrences(occurrences, rules), [self.early, self.later]
+        )
+        self.assertEqual(
+            core.matching_occurrences(occurrences, rules, NOW + timedelta(hours=1)),
+            [self.later],
+        )
+        self.assertEqual(core.matching_occurrences(occurrences, []), [])
+        self.assertEqual(core.matching_occurrences(occurrences, [{}]), [])
+
+    def test_inherit_trial_rules_moves_rules_to_returning_trial(self):
+        feed = core.normalize_trials(make_trials_payload())
+        old_id = "weekly-trial:hair:337:111"
+        links: dict = {
+            old_id: {
+                "trial_id": "hair",
+                "name": "Old Hairpin",
+                "image_url": "https://static.example/old.webp",
+                "events": [],
+                "rules": [{"map": "Spaceport", "condition": ""}],
+            }
+        }
+        updated, carried = core.inherit_trial_rules(links, feed)
+        self.assertEqual(carried, 1)
+        self.assertNotIn(old_id, updated)
+        self.assertEqual(
+            core.trial_rules(updated, self.hairpin.id),
+            [{"map": "Spaceport", "condition": ""}],
+        )
+        self.assertEqual(updated[self.hairpin.id]["trial_id"], "hair")
+        self.assertEqual(updated[self.hairpin.id]["name"], self.hairpin.name)
+        self.assertIn(old_id, links)  # input is not mutated
+        self.assertEqual(core.inherit_trial_rules(updated, feed)[1], 0)
+
+    def test_inherit_trial_rules_keeps_donor_events_and_current_rules(self):
+        feed = core.normalize_trials(make_trials_payload())
+        old_id = "weekly-trial:hair:337:111"
+        links: dict = {
+            old_id: {
+                "trial_id": "hair",
+                "name": "Old Hairpin",
+                "image_url": "",
+                "events": [self.later.key],
+                "rules": [{"condition": "Snowblind"}],
+            }
+        }
+        updated, carried = core.inherit_trial_rules(links, feed)
+        self.assertEqual(carried, 1)
+        self.assertEqual(updated[old_id]["events"], [self.later.key])
+        self.assertEqual(updated[old_id]["rules"], [])
+        self.assertEqual(
+            core.trial_rules(updated, self.hairpin.id),
+            [{"map": "", "condition": "Snowblind"}],
+        )
+        own = core.add_trial_rule(updated, self.hairpin, {"map": "Spaceport"})
+        self.assertEqual(core.inherit_trial_rules(own, feed), (own, 0))
+        # entries of the current week are never donors
+        current = core.add_trial_rule({}, self.bastion, {"condition": "Snowblind"})
+        current[self.bastion.id]["trial_id"] = "hair"
+        result, moved = core.inherit_trial_rules(current, feed)
+        self.assertEqual(moved, 0)
+        self.assertEqual(core.trial_rules(result, self.hairpin.id), [])
+
 
 class TrialProgressTests(unittest.TestCase):
     def test_no_milestones(self):
